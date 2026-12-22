@@ -711,7 +711,7 @@ def when(value):
 
 
 def task_options(db, actor, task_id):
-    """What this person can do next with a task, by tapping."""
+    """What this person can do next with a task, by tapping. WhatsApp shows three buttons at once."""
     task = get_task(db, actor, task_id)
     number = task["id"]
     done, items = checklist_progress(db, number)
@@ -721,7 +721,8 @@ def task_options(db, actor, task_id):
     if task["status"] == "completed" or task["staff"] != actor["id"]:
         return []
     move = {"assigned": ("Start", "started"), "started": ("Pause", "paused"), "paused": ("Resume", "started")}[task["status"]]
-    return [option(move[0], f"task {number} {move[1]}"), *checklist, finish_option(task), option("Write an update", f"task {number} update")]
+    third = checklist if done < items else [option("Write an update", f"task {number} update")]
+    return [option(move[0], f"task {number} {move[1]}"), finish_option(task), *third]
 
 
 def finish_option(task):
@@ -744,8 +745,7 @@ def progress_message(db, task, ask, text):
     number = f"task {task['id']}"
     going = option("Start now", f"{number} started") if task["status"] == "assigned" else option(
         "Still working on it", f"{number} update Still working on it")
-    return tappable(ask, [finish_option(task), going, option("I need help", f"{number} update I need help with this"),
-                          option("Write an update", f"{number} update")], text)
+    return tappable(ask, [finish_option(task), going, option("I need help", f"{number} update I need help with this")], text)
 
 
 def open_a_task(db, actor, text, tasks):

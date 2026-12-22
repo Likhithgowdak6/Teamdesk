@@ -31,7 +31,7 @@ Once configured, **Continue with Google** lets users with a verified Google emai
 
 ### WhatsApp connections
 
-**OpenWA.** Start the stack with `docker compose --env-file .env.saas -f compose.saas.yaml --profile openwa up -d --build`. The private gateway generates its bootstrap credential. Teamdesk provisions a session and a scoped key for each workspace and registers its signed webhook. Go to **Settings → Connect OpenWA**, then scan the code under **WhatsApp → Linked devices → Link a device**. The public HTTPS endpoint must be reachable from the gateway. The optional `OPENWA_ENGINE=baileys` selects the Baileys engine for new sessions on the bundled gateway.
+**OpenWA.** Start the stack with `docker compose --env-file .env.saas -f compose.saas.yaml --profile openwa up -d --build`. The private gateway generates its bootstrap credential. Teamdesk provisions a session and a scoped key for each workspace and registers its signed webhook. Go to **Settings → Connect OpenWA**, then scan the code under **WhatsApp → Linked devices → Link a device**. The public HTTPS endpoint must be reachable from the gateway. The gateway uses the Baileys engine, which can send buttons. Setting `OPENWA_ENGINE=whatsapp-web.js` switches back to messages that say what to type. Each engine keeps its own link, so scan the code again after changing it.
 
 **Official Meta WhatsApp.** The operator sets up a dedicated Meta app with WhatsApp and Facebook Login for Business Embedded Signup v4. Authorize `https://<domain>/connect/meta/callback` as an OAuth redirect URI. Supply `META_APP_ID`, `META_LOGIN_CONFIG_ID`, `META_APP_SECRET`, and `META_WEBHOOK_VERIFY_TOKEN` through deployment configuration and keep the secret values private. In the Meta App Dashboard, configure `https://<domain>/webhook/whatsapp` using that verification token and subscribe to `messages`. Meta requires this app-level configuration in its dashboard. For customer onboarding, enable Live mode and obtain the required permissions and approvals from Meta.
 
@@ -84,9 +84,11 @@ Managers and owners can assign tasks and see team records. Employees have access
 
 ## Tap instead of typing
 
-Messages that expect an answer come with choices to tap: **Start**, **Checklist**, **Done** and **Write an update** on a task, **Approve** and **Request changes** on a review, **Assign** and **Cancel** on a draft, and similar choices for attendance, reminders and agendas. Send `Menu` to see what you can do now. Typed commands keep working.
+Messages that expect an answer come with buttons to tap: **Start**, **Done** and **Write an update** or **Checklist** on a task, **Approve** and **Request changes** on a review, **Assign** and **Cancel** on a draft, and similar choices for attendance, reminders and agendas. Send `Menu` to see what you can do now. Typed commands keep working.
 
-WhatsApp only shows buttons for numbers on Meta's API. There, Teamdesk sends buttons, or a list when there are more than three choices. A phone linked through OpenWA sends the same choices as a poll. Teamdesk subscribes the connection to poll answers by itself. If a poll can't be sent, the message says what to type instead.
+A phone linked through OpenWA needs the gateway in `gateway/`, which `compose.saas.yaml` and `compose.openwa.yaml` build. It adds a button route to OpenWA 0.41.2, runs it on the Baileys engine, and includes two later Baileys fixes: one that makes phones show the buttons, and one that stops a caller passing for someone else's number. WhatsApp doesn't officially support buttons from linked phones, so an app update could hide them. If the gateway can't send buttons, the message says what to type instead. Numbers on Meta's API get the same buttons, or a list when there are more than three choices or a long label.
+
+WhatsApp shows up to three buttons on a message. With more choices it shows the first two and **See all options**.
 
 An answer counts only from the person it was sent to. One about an older draft, review or day is refused with an explanation. Checking out before the shift ends asks first, because it can't be undone.
 

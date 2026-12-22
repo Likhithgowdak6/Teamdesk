@@ -1,10 +1,10 @@
 services:
   openwa:
-    image: rmyndharis/openwa:latest
+    build: ./gateway
     ports:
       - "127.0.0.1:2785:2785"
     environment:
-      ENGINE_TYPE: "${OPENWA_ENGINE:-whatsapp-web.js}"
+      ENGINE_TYPE: "${OPENWA_ENGINE:-baileys}"
       SSRF_ALLOWED_HOSTS: teamdesk
     volumes:
       - openwa-data:/app/data

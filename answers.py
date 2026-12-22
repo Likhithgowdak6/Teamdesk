@@ -1,10 +1,8 @@
-"""Answers people can tap in WhatsApp instead of typing a command.
-
-WhatsApp only shows buttons for numbers on Meta's API. A linked phone sends the same answers as a poll.
-"""
+"""Answers people can tap in WhatsApp instead of typing a command."""
 import json
+import re
 
-QUESTION_LIMIT, ANSWER_LIMIT, MAX_ANSWERS = 255, 100, 12
+MESSAGE_LIMIT, ANSWER_LIMIT, MAX_ANSWERS = 1024, 100, 10
 
 
 class Message(str):
@@ -20,9 +18,8 @@ def option(label, command, **check):
 def tappable(ask, options, text=None, short="Choose an answer"):
     """`text` replaces `ask` where tapping isn't possible. `short` heads the answers when `ask` is too long to."""
     message = Message(ask if text is None else text)
-    # A poll needs two different answers.
     unique = list({choice["label"]: choice for choice in reversed(options)}.values())[::-1][:MAX_ANSWERS]
-    if len(unique) > 1:
+    if unique:
         message.ask, message.short, message.options = ask.strip(), short, unique
     return message
 
@@ -42,20 +39,25 @@ def labels(choices):
     return [choice["label"] for choice in json.loads(choices)["options"]] if choices else []
 
 
-def poll(choices):
-    """The poll question and answers, and whether the full message has to go first because it's too long for a question."""
+def buttons(question, choices):
+    """The message and its reply buttons, and whether the full message has to go first because it's too long to have any."""
     data = json.loads(choices)
-    lines = [line.strip() for line in data["ask"].splitlines() if line.strip()]
-    question = " · ".join(lines)
-    fits = len(lines) <= 4 and len(question) <= QUESTION_LIMIT
-    return question if fits else data["short"][:QUESTION_LIMIT], labels(choices), not fits
+    replies = [{"id": f"teamdesk:{question}:{number}", "text": name} for number, name in enumerate(labels(choices))]
+    fits = len(data["ask"]) <= MESSAGE_LIMIT
+    return data["ask"] if fits else data["short"], replies, not fits
+
+
+def tapped(button):
+    """Which question a tapped button belongs to and which answer it is, or None if it isn't one of ours."""
+    match = re.fullmatch(r"teamdesk:([0-9]{1,18}):([0-9]{1,2})", str(button.get("id"))) if isinstance(button, dict) else None
+    return (int(match[1]), int(match[2])) if match else None
 
 
 def interactive(choices):
     """The same answers as Meta reply buttons, or as a list when there are more than three or a label is long."""
     data = json.loads(choices)
     names = labels(choices)
-    if len(data["ask"]) > 1024:
+    if len(data["ask"]) > MESSAGE_LIMIT:
         return None
     if len(names) <= 3 and all(len(name) <= 20 for name in names):
         action = {"buttons": [{"type": "reply", "reply": {"id": str(number), "title": name}} for number, name in enumerate(names)]}

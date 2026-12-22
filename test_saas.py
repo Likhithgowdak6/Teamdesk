@@ -956,15 +956,15 @@ class TaskTest(Workspaces):
                                   (staff, kind, kind)).fetchone())
         return row | {"labels": answers.labels(row["choices"])}
 
-    def vote(self, message, label, **changes):
-        """What the gateway reports after a tap. WhatsApp has rewritten the chat part of the message ID by then."""
-        key = f"3EB0{message['id']:012X}"
+    def press(self, message, label, **changes):
+        """What the gateway reports when someone taps a button on a message that has reached them."""
         with self.db() as db:
-            db.execute("UPDATE outbox SET status='accepted',detail=? WHERE id=?", (f"true_111222333@lid_{key}", message["id"]))
-        self.votes = getattr(self, "votes", 0) + 1
-        return {"event": "poll.vote", "sessionId": "s", "data": {
-            "pollMessageId": f"true_9{message['staff']}@c.us_{key}_out", "chatId": "111222333@lid", "voterId": "111222333@lid",
-            "selectedOptions": [label], "timestamp": int(self.at.timestamp()), "timestampMs": int(self.at.timestamp() * 1000) + self.votes} | changes}
+            db.execute("UPDATE outbox SET status='accepted' WHERE id=?", (message["id"],))
+        self.presses = getattr(self, "presses", 0) + 1
+        return {"event": "message.received", "sessionId": "s", "data": {
+            "id": f"3EB0{self.presses:012X}", "from": "111222333@lid", "chatId": "111222333@lid", "fromMe": False, "type": "text", "body": label,
+            "button": {"id": f"teamdesk:{message['id']}:{message['labels'].index(label)}", "text": label},
+            "timestamp": int(self.at.timestamp())} | changes}
 
     def tap(self, staff, label, message=None, voter=None, event=None):
         """Tap an answer and return the reply, or None if nothing happened."""
@@ -973,7 +973,7 @@ class TaskTest(Workspaces):
         with self.db() as db:
             phone = db.execute("SELECT phone FROM staff WHERE id=?", (voter or staff,)).fetchone()["phone"]
             before = db.execute("SELECT max(id) FROM outbox").fetchone()[0]
-        event = event or self.vote(message, label)
+        event = event or self.press(message, label)
         with saas.workspace(self.company), patch.object(openwa, "now", lambda: self.at), patch.object(openwa, "sender_phone", return_value=phone):
             openwa.ingest(event)
             whatsapp.process_incoming()
@@ -984,11 +984,11 @@ class TaskTest(Workspaces):
     def test_a_task_can_be_done_entirely_by_tapping(self):
         task = self.task(checklist=["Draft", "Final"])
         given = self.offered(RAVI)
-        self.assertEqual(given["labels"], ["Start", "Checklist (0 of 2)", "Done", "Write an update"])
-        self.assertIn(f"Reply “task {task} started”", given["body"])  # Typing still works, and is what goes out if a poll can't.
+        self.assertEqual(given["labels"], ["Start", "Done", "Checklist (0 of 2)"])
+        self.assertIn(f"Reply “task {task} started”", given["body"])  # Typing still works, and is what goes out if buttons can't.
         self.assertEqual(json.loads(given["choices"])["ask"], f"Task #{task}: Design the poster.")
         self.assertEqual(self.tap(RAVI, "Start"), f"Task #{task} marked started.")
-        self.assertEqual(self.offered(RAVI)["labels"], ["Pause", "Checklist (0 of 2)", "Done", "Write an update"])
+        self.assertEqual(self.offered(RAVI)["labels"], ["Pause", "Done", "Checklist (0 of 2)"])
         self.assertEqual((self.details(task)["status"], self.details(task)["history"][-1]["name"]), ("started", "Ravi Kumar"))
         self.tap(RAVI, "Checklist (0 of 2)")
         listed = self.offered(RAVI)
@@ -996,6 +996,7 @@ class TaskTest(Workspaces):
         self.assertIn("1 of 2 done", self.tap(RAVI, "1. Draft"))
         self.assertEqual(self.offered(RAVI)["labels"], ["2. Final", "Done"])
         self.assertIn("2 of 2 done", self.tap(RAVI, "2. Final", listed))  # The first list still works.
+        self.assertEqual(self.offered(RAVI)["labels"], ["Pause", "Done", "Write an update"])
         self.assertIn("What’s your update", self.tap(RAVI, "Write an update"))
         self.assertEqual(self.say(RAVI, "Assign new colours to the header."), f"Progress saved on task #{task}.")
         self.assertEqual(self.details(task)["history"][-1]["note"], "Assign new colours to the header.")
@@ -1008,18 +1009,22 @@ class TaskTest(Workspaces):
         task = self.task()
         message = self.offered(RAVI)
         self.assertIsNone(self.tap(RAVI, "Start", message, voter=MEERA))
-        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start", selectedOptions=[])))
-        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start", selectedOptions=["Something else"])))
-        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start", pollMessageId="true_1@c.us_3EB0FFFFFFFFFFFF")))
-        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start") | {"sessionId": "other"}))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.press(message, "Start", button={"id": f"teamdesk:{message['id']}:9", "text": "Start"})))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.press(message, "Start", button={"id": "teamdesk:99999:0", "text": "Start"})))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.press(message, "Start", fromMe=True)))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.press(message, "Start") | {"sessionId": "other"}))
         self.assertEqual(self.details(task)["status"], "assigned")
-        event = self.vote(message, "Start")
+        # A button from somewhere else is only what its label says.
+        for button in ({"id": "cancel", "text": "My tasks"}, "teamdesk:1:0", {"id": None}, None):
+            self.assertIn("Design the poster", self.tap(RAVI, "Start", message, event=self.press(message, "Start", body="My tasks", button=button)))
+        self.assertEqual(self.details(task)["status"], "assigned")
+        event = self.press(message, "Start")
         self.assertEqual(self.tap(RAVI, "Start", message, event=event), f"Task #{task} marked started.")
         self.assertIsNone(self.tap(RAVI, "Start", message, event=event))  # The gateway delivers at least once.
-        self.assertEqual(self.tap(RAVI, "Done", message), f"Task #{task} marked completed.")  # Changing the answer counts again.
-        # The same vote through the signed callback, and a forged one.
+        self.assertEqual(self.tap(RAVI, "Done", message), f"Task #{task} marked completed.")  # Another button on the same message.
+        # The same tap through the signed callback, and a forged one.
         other = self.task()
-        event = self.vote(self.offered(RAVI), "Start", voterId="919333344444@c.us")
+        event = self.press(self.offered(RAVI), "Start", **{"from": "919333344444@c.us", "chatId": "919333344444@c.us"})
         path, raw = f"/webhook/openwa/{self.company['webhook']}", json.dumps(event).encode()
         self.http(path, raw=raw, expected=401, extra={"HTTP_X_OPENWA_SIGNATURE": "sha256=" + "0" * 64})
         self.http(path, raw=raw, extra={"HTTP_X_OPENWA_SIGNATURE": "sha256=" + hmac.new(b"w", raw, hashlib.sha256).hexdigest()})
@@ -1091,7 +1096,7 @@ class TaskTest(Workspaces):
         self.http("/api/reminders", {"title": "Call the client", "due": "2026-12-22T15:00"}, self.owner)
         self.clock(22, 15, 1)
         self.tick()
-        self.assertEqual(self.offered(RAVI, "task_due")["labels"], ["Done", "Start now", "I need help", "Write an update"])
+        self.assertEqual(self.offered(RAVI, "task_due")["labels"], ["Done", "Start now", "I need help"])
         self.tap(RAVI, "I need help")
         self.assertIn("I need help with this", self.sent(OWNER, "task_update")[-1])
         self.say(RAVI, f"task {task} started")
@@ -1103,7 +1108,7 @@ class TaskTest(Workspaces):
         self.clock(23, 18, 31)
         self.tick()
         asked = self.offered(RAVI, "task_followup")
-        self.assertEqual(asked["labels"], ["Done", "Still working on it", "I need help", "Write an update"])
+        self.assertEqual(asked["labels"], ["Done", "Still working on it", "I need help"])
         self.assertIn("Progress saved", self.tap(RAVI, "Still working on it", asked))
         self.assertEqual(self.offered(OWNER, "daily_summary")["labels"], ["Team tasks", "Team agenda"])
         self.task(title="Print the banners")
@@ -1114,59 +1119,45 @@ class TaskTest(Workspaces):
         self.assertIn("completed", self.tap(RAVI, "#1 Design the poster"))
         with self.db() as db:  # Whatever was sent has to be something WhatsApp accepts.
             for row in db.execute("SELECT choices FROM outbox WHERE choices IS NOT NULL").fetchall():
-                question, labels, _ = answers.poll(row["choices"])
-                self.assertTrue(0 < len(question) <= 255 and 2 <= len(labels) <= 12 and len(set(labels)) == len(labels))
-                self.assertTrue(all(0 < len(label) <= 100 for label in labels))
+                text, buttons, _ = answers.buttons(1, row["choices"])
+                self.assertTrue(0 < len(text) <= 1024 and 1 <= len(buttons) <= 10 and len({button["text"] for button in buttons}) == len(buttons))
+                self.assertTrue(all(0 < len(button["text"]) <= 100 for button in buttons))
 
-    def test_polls_fall_back_to_text(self):
-        calls, hooks = [], [{"id": "h", "active": True, "url": "https://t/webhook/openwa/x", "events": ["message.received"]}]
-        refuse = {}
+    def test_buttons_fall_back_to_text(self):
+        calls, refuse = [], {}
 
         def call(path, payload=None, *, idempotency_key=None, timeout=15, method=None, kind=dict):
-            calls.append((method or ("POST" if payload else "GET"), path, payload, idempotency_key))
+            calls.append((path, payload, idempotency_key))
             if path in refuse:
                 raise HTTPError("http://gateway", refuse[path], "", None, None)
-            if path == "webhooks":
-                return [dict(hook) for hook in hooks]
-            if path == "webhooks/h":
-                hooks[0]["events"] = payload["events"]
-                return {}
-            return {"messageId": f"true_1@c.us_3EB0{len(calls):012X}"}
+            return {"messageId": f"3EB0{len(calls):012X}"}
 
         def deliver():
             calls.clear()
             with saas.workspace(self.company), patch.object(openwa, "call", side_effect=call):
                 whatsapp.deliver()
-            return [entry[:3] for entry in calls if entry[1].startswith("messages/")]
+            return [path for path, _, _ in calls]
 
-        openwa.LISTENING.clear()
-        self.addCleanup(openwa.LISTENING.clear)
         self.task()
-        (method, path, poll), = deliver()
-        self.assertEqual((path, poll["name"], poll["options"]), ("messages/send-poll", "Task #1: Design the poster.", ["Start", "Done", "Write an update"]))
-        self.assertEqual(hooks[0]["events"], ["message.received", "poll.vote"])  # An older connection now reports taps.
-        self.task(description="Use the new logo.\n" * 30)
-        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-text", "messages/send-poll"])
-        self.assertEqual(calls[-1][2]["name"], "Task #2: choose an answer")
-        self.assertNotIn("webhooks", [entry[1] for entry in calls])
-        self.assertEqual(len({entry[3] for entry in calls}), 2)
-        refuse["messages/send-poll"] = 501
+        self.assertEqual(deliver(), ["messages/send-buttons"])
+        self.assertEqual(calls[0][1], {"chatId": "919333344444@c.us", "text": "Task #1: Design the poster.", "buttons": [
+            {"id": f"teamdesk:{self.offered(RAVI)['id']}:{place}", "text": text} for place, text in enumerate(["Start", "Done", "Write an update"])]})
+        self.say(RAVI, "daily summary")
+        self.assertEqual(deliver(), ["messages/send-text"])  # Nothing to answer.
+        with self.db() as db:
+            app.reply_whatsapp(db, RAVI, answers.tappable("Long. " * 300, [answers.option("Menu", "menu")]), self.at)
+        self.assertEqual(deliver(), ["messages/send-text", "messages/send-buttons"])
+        self.assertEqual((calls[1][1]["text"], len(calls[1][1]["buttons"])), ("Choose an answer", 1))
+        self.assertEqual(len({key for _, _, key in calls}), 2)
+        for code in (404, 501):  # A gateway without the button route, and one on an engine that can't send them.
+            refuse["messages/send-buttons"] = code
+            task = self.task()
+            self.assertEqual(deliver(), ["messages/send-buttons", "messages/send-text"])
+            self.assertIn(f"Reply “task {task} started”", calls[-1][1]["text"])
+        refuse["messages/send-buttons"] = 503  # Not ready yet, so the buttons themselves are tried again later.
         self.task()
-        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-poll", "messages/send-text"])
-        self.assertIn("Reply “task 3 started”", calls[-1][2]["text"])
-        refuse["messages/send-poll"] = 503  # Not ready yet, so the poll itself is tried again later.
-        self.task()
-        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-poll"])
+        self.assertEqual(deliver(), ["messages/send-buttons"])
         self.assertEqual(len(self.sent(RAVI, "task")), 1)
-        openwa.LISTENING.clear()
-        refuse = {"webhooks": 403}
-        self.clock(22, 14, 40)
-        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-text"])  # Taps wouldn't be reported.
-        self.assertEqual(self.sent(RAVI, "task"), [])
-        openwa.LISTENING.clear()
-        refuse, hooks[0]["url"] = {}, "https://elsewhere.example/hook"
-        self.task()
-        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-text"])
 
     def test_buttons_on_meta(self):
         meta = self.company | {"provider": "meta", "connection_id": "m", "credentials": {
@@ -1179,9 +1170,12 @@ class TaskTest(Workspaces):
                 "SELECT * FROM outbox WHERE staff=? ORDER BY id", (RAVI,))]
             db.execute("UPDATE outbox SET provider='meta',connection_id='m',detail='wamid.'||id")
         with saas.workspace(meta):
-            listed, buttons = (whatsapp.delivery_payload(row, self.at)["interactive"] for row in rows)
-            self.assertEqual([row["title"] for row in listed["action"]["sections"][0]["rows"]], ["Start", "Checklist (0 of 1)", "Done", "Write an update"])
-            self.assertEqual([button["reply"]["title"] for button in buttons["action"]["buttons"]], ["Start", "Done", "Write an update"])
+            sent = [whatsapp.delivery_payload(row, self.at)["interactive"]["action"]["buttons"] for row in rows]
+            self.assertEqual([[button["reply"]["title"] for button in buttons] for buttons in sent],
+                             [["Start", "Done", "Checklist (0 of 1)"], ["Start", "Done", "Write an update"]])
+            for names in (["A", "B", "C", "D"], ["A button name Meta has no room for"]):
+                listed = answers.interactive(answers.encode(answers.tappable("Which?", [answers.option(name, "menu") for name in names])))
+                self.assertEqual((listed["type"], len(listed["action"]["sections"][0]["rows"])), ("list", len(names)))
             self.assertIsNone(whatsapp.delivery_payload(rows[0] | {"last_message": None}, self.at))  # Outside the 24-hour window.
 
             def press(sender, key, question=rows[0]["id"], number="0"):

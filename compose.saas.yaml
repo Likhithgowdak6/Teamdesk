@@ -69,12 +69,12 @@ services:
     command: ["python", "-m", "production", "worker"]
     stop_grace_period: 90s
   openwa:
-    image: rmyndharis/openwa:latest
+    build: ./gateway
     profiles: ["openwa"]
     restart: unless-stopped
     environment:
       AUTO_START_SESSIONS: "true"
-      ENGINE_TYPE: "${OPENWA_ENGINE:-whatsapp-web.js}"
+      ENGINE_TYPE: "${OPENWA_ENGINE:-baileys}"
     ports:
       - "127.0.0.1:2785:2785"
     stop_grace_period: 90s
