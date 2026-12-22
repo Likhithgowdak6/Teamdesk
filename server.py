@@ -205,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
             expected = os.getenv("TEAMDESK_PUBLIC_ORIGIN", "").rstrip("/")
             if self.headers.get("Sec-Fetch-Site") == "cross-site" or (expected and origin and origin != expected):
                 raise app.Problem("Cross-site requests are unavailable.", 403)
-        if path in {"/api/login", "/api/signup", "/api/accept", "/api/logout", "/api/google-create"} and method == "POST":
+        if path in {"/api/login", "/api/signup", "/api/accept", "/api/logout", "/api/google-create", "/api/google-app"} and method == "POST":
             return self.saas_account(path)
         company = saas.session(self.session_key())
         if path == "/connect/meta/callback" or path.startswith("/api/whatsapp/connect/"):
@@ -225,20 +225,27 @@ class Handler(BaseHTTPRequestHandler):
             raise app.Problem("Google sign-in is unavailable.", 404)
         if path == "/connect/google":
             saas.throttle("google-start:" + self.client_address[0], 30, 60)
-            url, token = google_signin.begin(config)
+            url, token = google_signin.begin(config, parse_qs(urlsplit(self.path).query).get("app", [""])[0])
             return self.respond(303, extra={"Location": url} | self.google_cookie(token, google_signin.PENDING_SECONDS))
         query = parse_qs(urlsplit(self.path).query)
         try:
-            session, enrollment = google_signin.finish(
+            stage, token = google_signin.finish(
                 config, self.cookie_value(google_signin.COOKIE), query.get("state", [""])[0],
                 query.get("code", [""])[0], self.session_key(),
             )
         except app.Problem:
             return self.respond(303, extra={"Location": "/#google-error"} | self.google_cookie("", 0))
-        if session:
-            return self.respond(303, extra={"Location": "/"} | self.cookie(session, saas.SESSION_SECONDS))
-        return self.respond(303, extra={"Location": "/#google-create"} |
-                            self.google_cookie(enrollment, google_signin.PENDING_SECONDS))
+        if stage == "app":
+            link = f"{google_signin.APP_LINK}?code={token}"
+            page = (app.ROOT / "app-return.html").read_text("utf-8").replace("{link}", link)
+            return self.respond(200, page.encode(), "text/html; charset=utf-8", self.google_cookie("", 0))
+        location, cookie = self.google_entry(stage, token)
+        return self.respond(303, extra={"Location": location} | cookie)
+
+    def google_entry(self, stage, token):
+        if stage == "session":
+            return "/", self.cookie(token, saas.SESSION_SECONDS)
+        return "/#google-create", self.google_cookie(token, google_signin.PENDING_SECONDS)
 
     def managed_meta_callback(self, method):
         if not connect.meta_available():
@@ -304,6 +311,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logout":
             saas.logout(previous)
             return self.json({"ok": True}, extra=self.cookie("", 0))
+        if path == "/api/google-app":
+            if not self.google_config():
+                raise app.Problem("Google sign-in is unavailable.", 404)
+            saas.throttle("google-app:" + self.client_address[0], 30, 60)
+            location, cookie = self.google_entry(*google_signin.finish_app(data.get("code"), data.get("verifier"), previous))
+            return self.json({"next": location}, extra=cookie)
         if path == "/api/google-create":
             if not self.google_config():
                 raise app.Problem("Google sign-in is unavailable.", 404)

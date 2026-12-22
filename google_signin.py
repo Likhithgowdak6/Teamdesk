@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 from functools import partial
@@ -14,6 +15,7 @@ import teamdesk as app
 COOKIE = "__Host-teamdesk-google"
 PENDING_SECONDS = 900
 CALLBACK = "/connect/google/callback"
+APP_LINK = "org.duckdns.teamdeskapp://login"
 
 
 def settings():
@@ -45,18 +47,24 @@ def pending(db, token, stage):
     return json.loads(row["payload"])
 
 
-def begin(config):
+def s256(verifier):
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+
+
+def begin(config, app_challenge=""):
+    """Start sign-in. The Android app passes the hash of a secret that only it can later present."""
     client, _, redirect = config
+    if app_challenge and not re.fullmatch(r"[A-Za-z0-9_-]{43}", app_challenge):
+        raise app.Problem("Open the Teamdesk app and try again.")
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(48)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     with saas.registry(True) as db:
-        token = save_pending(db, "authorize", {"state": state, "nonce": nonce, "verifier": verifier})
+        token = save_pending(db, "authorize", {"state": state, "nonce": nonce, "verifier": verifier, "app": app_challenge})
     query = urlencode({
         "client_id": client, "redirect_uri": redirect, "response_type": "code",
         "scope": "openid email", "state": state, "nonce": nonce,
-        "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account",
+        "code_challenge": s256(verifier), "code_challenge_method": "S256", "prompt": "select_account",
     })
     return "https://accounts.google.com/o/oauth2/v2/auth?" + query, token
 
@@ -89,6 +97,7 @@ def identity(config, code, flow):
 
 
 def finish(config, token, state, code, previous):
+    """Return the next stage ("session", "create", or "app") and its token."""
     with saas.registry(True) as db:
         flow = pending(db, token, "authorize")
         if not secrets.compare_digest(state.encode(), flow["state"].encode()):
@@ -98,10 +107,29 @@ def finish(config, token, state, code, previous):
         raise app.Problem("Google sign-in was cancelled.", 401)
     profile = identity(config, code, flow)
     with saas.registry(True) as db:
-        account = find_account(db, profile["subject"])
-        if account:
-            return saas.issue_session(db, account["company"], account["email"], previous), ""
-        return "", save_pending(db, "create", profile)
+        if flow.get("app"):
+            return "app", save_pending(db, "app", {"challenge": flow["app"], "profile": profile})
+        return enter(db, profile, previous)
+
+
+def enter(db, profile, previous):
+    account = find_account(db, profile["subject"])
+    if account:
+        return "session", saas.issue_session(db, account["company"], account["email"], previous)
+    return "create", save_pending(db, "create", profile)
+
+
+def finish_app(code, verifier, previous):
+    """Exchange the browser's one-time code for a sign-in inside the Android app."""
+    if not isinstance(code, str) or not isinstance(verifier, str) or len(code) > 100 or len(verifier) > 100:
+        raise app.Problem("Google sign-in could not be verified.", 401)
+    with saas.registry(True) as db:
+        flow = pending(db, code, "app")
+        db.execute("DELETE FROM google_pending WHERE digest=?", (saas.digest(code),))
+    if not secrets.compare_digest(s256(verifier), flow["challenge"]):
+        raise app.Problem("Google sign-in could not be verified.", 401)
+    with saas.registry(True) as db:
+        return enter(db, flow["profile"], previous)
 
 
 def find_account(db, subject):

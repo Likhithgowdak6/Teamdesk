@@ -252,7 +252,7 @@ legend { padding: 0 5px; font-size: .82rem; font-weight: 650; }
 .bubble time { display: block; margin-top: 4px; color: var(--muted); text-align: right; font-size: .68rem; }
 .chat-form { display: flex; gap: 8px; padding: 13px; }
 .chat-form input { flex: 1; }
-.inbox { display: grid; grid-template-columns: minmax(220px, 320px) minmax(0, 1fr); height: clamp(440px, calc(100dvh - 226px), 860px); }
+.inbox { display: grid; grid-template-columns: minmax(220px, 320px) minmax(0, 1fr); height: 640px; height: clamp(440px, calc(100dvh - 226px), 860px); }
 .conversations { overflow: auto; padding: 8px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
 .conversation { display: flex; align-items: center; gap: 11px; padding: 11px 10px; border-radius: 16px; text-decoration: none; }
 .conversation:hover { background: #ffffff73; }
@@ -309,6 +309,7 @@ legend { padding: 0 5px; font-size: .82rem; font-weight: 650; }
 .login .brand { padding: 0; margin-bottom: 26px; }
 .login h1 { font-size: 2rem; }
 .login form { margin-top: 18px; }
+.return-help { margin: 10px 0 20px; }
 .login .google-signin {
   width: 100%;
   min-height: 40px;
@@ -370,7 +371,7 @@ dialog::backdrop { background: #1e114c4d; }
   .inbox { display: block; height: auto; }
   .conversations { border-right: 0; }
   .inbox .thread, .inbox.opened .conversations { display: none; }
-  .inbox.opened .thread { display: flex; height: calc(100dvh - 192px - env(safe-area-inset-bottom)); }
+  .inbox.opened .thread { display: flex; height: calc(100vh - 192px); height: calc(100dvh - 192px - env(safe-area-inset-bottom)); }
   .back { display: inline-flex; }
   /* An open conversation takes over the screen, and the tab bar makes room for the keyboard. */
   .content:has(.inbox.opened) .page-heading, .content:has(.inbox.opened) .guide { display: none; }

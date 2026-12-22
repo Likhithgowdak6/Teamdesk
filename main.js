@@ -652,6 +652,8 @@ async function refresh() { await reload(); render(); }
 async function downloadFile(path, name) {
   const response = await fetch(path, { headers: { "X-Demo-Actor": state.actor } });
   if (!response.ok) throw new Error("Couldn’t export the report.");
+  // The Android app saves files itself; its web engine can't download a blob.
+  if (navigator.userAgent.includes("TeamdeskApp/")) return location.assign(path);
   const url = URL.createObjectURL(await response.blob());
   const anchor = document.createElement("a");
   anchor.href = url;

@@ -1,13 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Teamdesk</string>
-    <string name="site" translatable="false">https://teamdesk-app.duckdns.org/</string>
-    <string name="asset_statements" translatable="false">[{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://teamdesk-app.duckdns.org\"}}]</string>
+    <string name="sign_in_scheme" translatable="false">org.duckdns.teamdeskapp</string>
+    <string name="offline_title">Can’t reach Teamdesk</string>
+    <string name="offline_text">Check your internet connection, then try again.</string>
+    <string name="secure_title">Couldn’t connect securely</string>
+    <string name="secure_text">Check that your phone’s date and time are correct, then try again.</string>
+    <string name="retry">Try again</string>
+    <string name="engine_title">Update needed</string>
+    <string name="engine_text">Teamdesk needs a newer Android System WebView. Update it from the Play Store, then open Teamdesk again.</string>
+    <string name="update">Update</string>
+    <string name="no_browser">Install a web browser to sign in with Google.</string>
+    <string name="no_files">No app on this phone can choose a file.</string>
+    <string name="downloading">Saving to Downloads…</string>
+    <string name="download_failed">Couldn’t save the file.</string>
+    <string name="storage_needed">Allow storage access to save files.</string>
     <color name="sky">#E9F0FF</color>
-    <style name="Teamdesk" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@color/sky</item>
+    <color name="ink">#201B32</color>
+    <color name="muted">#544D68</color>
+    <color name="purple">#603CDE</color>
+    <style name="TeamdeskBase" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@drawable/launch</item>
+        <item name="android:colorAccent">@color/purple</item>
         <item name="android:statusBarColor">@color/sky</item>
-        <item name="android:navigationBarColor">@color/sky</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+    <style name="Teamdesk" parent="TeamdeskBase" />
 </resources>

@@ -7,7 +7,7 @@ RUN pip install --no-cache-dir -r requirements-production.txt \
     && useradd -u 10001 -g 10001 -M teamdesk \
     && mkdir /teamdesk-data \
     && chown 10001:10001 /teamdesk-data
-COPY *.py index.html privacy.html main.js style.css favicon.svg google-g.png \
+COPY *.py index.html privacy.html app-return.html main.js style.css favicon.svg google-g.png \
     icon-192.png icon-512.png apple-touch-icon.png manifest.webmanifest assetlinks.json ./
 USER 10001:10001
 CMD ["python", "-m", "production", "serve"]

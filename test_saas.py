@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from cryptography.fernet import Fernet
 
+import google_signin
 import openwa_gateway as openwa
 import production
 import saas
@@ -209,6 +210,36 @@ class SaaSTest(unittest.TestCase):
                 self.assertEqual([m["body"] for m in messages[-3:]],
                                  ["Ok, calling now", "help", app.command_help(ravi)])
         self.assertEqual(self.http("/api/workspace", cookie=cookie)[0]["unread"], 0)
+
+    def test_google_sign_in_returns_to_the_android_app(self):
+        self.enterContext(patch.dict(os.environ, {"GOOGLE_CLIENT_ID": "client", "GOOGLE_CLIENT_SECRET": "secret"}))
+        verifier = "v" * 43
+
+        def browser(challenge):
+            _, headers = self.http(f"/connect/google?app={challenge}", expected=303)
+            cookie = headers["Set-Cookie"].partition(";")[0]
+            state = parse_qs(urlsplit(headers["Location"]).query)["state"][0]
+            with patch.object(google_signin, "identity", return_value={"subject": "one", "email": "asha@example.com"}):
+                page, headers = self.http(f"/connect/google/callback?state={state}&code=x", cookie=cookie, expected=200)
+            self.assertNotIn("__Host-teamdesk=", headers["Set-Cookie"])
+            return page.decode().partition("login?code=")[2].partition('"')[0]
+
+        self.http("/connect/google?app=short", expected=400)
+        challenge = google_signin.s256(verifier)
+        code = browser(challenge)
+        self.http("/api/google-app", {"code": code, "verifier": "w" * 43}, expected=401)
+        self.http("/api/google-app", {"code": code, "verifier": verifier}, expected=401)
+        self.http("/api/google-app", {"code": code}, expected=401)
+        result, headers = self.http("/api/google-app", {"code": browser(challenge), "verifier": verifier})
+        self.assertEqual(result, {"next": "/#google-create"})
+        workspace = {"slug": "alpha", "company": "alpha", "name": "Asha", "phone": "9111222333"}
+        self.http("/api/google-create", workspace, headers["Set-Cookie"].partition(";")[0])
+        code = browser(challenge)
+        result, headers = self.http("/api/google-app", {"code": code, "verifier": verifier})
+        self.assertEqual(result, {"next": "/"})
+        state, _ = self.http("/api/workspace", cookie=headers["Set-Cookie"].partition(";")[0])
+        self.assertEqual(state["actor"]["name"], "Asha")
+        self.http("/api/google-app", {"code": code, "verifier": verifier}, expected=401)
 
     def test_chat_columns_are_added_to_existing_workspaces(self):
         cookie = self.create("alpha")
