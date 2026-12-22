@@ -31,6 +31,7 @@ import whatsapp_connect as connect
 
 class Workspaces(unittest.TestCase):
     def setUp(self):
+        (app.ROOT / "data").mkdir(exist_ok=True)
         directory = tempfile.TemporaryDirectory(dir=app.ROOT / "data")
         self.addCleanup(directory.cleanup)
         self.enterContext(patch.multiple(saas, ENABLED=True, DATA=Path(directory.name)))
