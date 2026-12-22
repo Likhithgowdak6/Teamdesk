@@ -1,0 +1,41 @@
+services:
+  openwa:
+    image: rmyndharis/openwa:latest
+    ports:
+      - "127.0.0.1:2785:2785"
+    environment:
+      ENGINE_TYPE: "${OPENWA_ENGINE:-whatsapp-web.js}"
+      SSRF_ALLOWED_HOSTS: teamdesk
+    volumes:
+      - openwa-data:/app/data
+    stop_grace_period: 90s
+
+  teamdesk:
+    image: python:3.12-slim
+    working_dir: /app
+    command: ["python", "-B", "server.py"]
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      TEAMDESK_HOST: 0.0.0.0
+      TEAMDESK_MODE: live
+      TEAMDESK_WHATSAPP_PROVIDER: openwa
+      TEAMDESK_DB: /teamdesk-data/workspace.sqlite3
+      TEAMDESK_OWNER_NAME: "${TEAMDESK_OWNER_NAME:-Workspace owner}"
+      TEAMDESK_OWNER_PHONE: "${TEAMDESK_OWNER_PHONE:-}"
+      TEAMDESK_ADMIN_PASSWORD: "${TEAMDESK_ADMIN_PASSWORD:-}"
+      TEAMDESK_ORG: "${TEAMDESK_ORG:-Teamdesk}"
+      OPENWA_URL: http://openwa:2785
+      OPENWA_SESSION_ID: "${OPENWA_SESSION_ID:-}"
+      OPENWA_API_KEY: "${OPENWA_API_KEY:-}"
+      OPENWA_WEBHOOK_SECRET: "${OPENWA_WEBHOOK_SECRET:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      TEAMDESK_AI_BOOKKEEPING: "${TEAMDESK_AI_BOOKKEEPING:-0}"
+      OPENAI_BOOKKEEPING_MODEL: "${OPENAI_BOOKKEEPING_MODEL:-gpt-4.1-mini}"
+    volumes:
+      - .:/app:ro
+      - teamdesk-data:/teamdesk-data
+
+volumes:
+  openwa-data:
+  teamdesk-data:

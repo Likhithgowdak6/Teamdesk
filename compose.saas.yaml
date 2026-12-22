@@ -1,0 +1,106 @@
+x-teamdesk: &teamdesk
+  build: .
+  restart: unless-stopped
+  environment: &teamdesk-environment
+    TEAMDESK_MODE: saas
+    TEAMDESK_HOST: 0.0.0.0
+    TEAMDESK_SAAS_DATA: /teamdesk-data
+    TEAMDESK_PUBLIC_ORIGIN: "https://${TEAMDESK_DOMAIN:?Set TEAMDESK_DOMAIN}"
+    TEAMDESK_SECRET_KEY: "${TEAMDESK_SECRET_KEY:?Generate TEAMDESK_SECRET_KEY}"
+    TEAMDESK_SIGNUP: "${TEAMDESK_SIGNUP:-0}"
+    TEAMDESK_TRUSTED_PROXY: "172.30.152.2"
+    OPENWA_URL: "${OPENWA_URL:-http://openwa:2785}"
+    WHATSAPP_GRAPH_VERSION: "${WHATSAPP_GRAPH_VERSION:-v23.0}"
+    OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+    TEAMDESK_AI_BOOKKEEPING: "${TEAMDESK_AI_BOOKKEEPING:-0}"
+    STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+    STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
+    STRIPE_PRICE_STARTER: "${STRIPE_PRICE_STARTER:-}"
+    STRIPE_PRICE_TEAM: "${STRIPE_PRICE_TEAM:-}"
+    STRIPE_PRICE_BUSINESS: "${STRIPE_PRICE_BUSINESS:-}"
+  volumes:
+    - workspaces:/teamdesk-data
+  networks:
+    - teamdesk
+
+services:
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      TEAMDESK_DOMAIN: "${TEAMDESK_DOMAIN:?Set TEAMDESK_DOMAIN}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - proxy-data:/data
+    networks:
+      teamdesk:
+        ipv4_address: "172.30.152.2"
+  app:
+    <<: *teamdesk
+    environment:
+      <<: *teamdesk-environment
+      OPENWA_ADMIN_KEY_FILE: /openwa-managed/bootstrap.key
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET:-}"
+      META_APP_ID: "${META_APP_ID:-}"
+      META_APP_SECRET: "${META_APP_SECRET:-}"
+      META_WEBHOOK_VERIFY_TOKEN: "${META_WEBHOOK_VERIFY_TOKEN:-}"
+      META_LOGIN_CONFIG_ID: "${META_LOGIN_CONFIG_ID:-}"
+      META_REGISTER_NEW_NUMBERS: "${META_REGISTER_NEW_NUMBERS:-0}"
+      META_NOTIFICATION_TEMPLATE: "${META_NOTIFICATION_TEMPLATE:-}"
+      META_NOTIFICATION_LANGUAGE: "${META_NOTIFICATION_LANGUAGE:-en_US}"
+    volumes:
+      - workspaces:/teamdesk-data
+      - openwa-managed:/openwa-managed:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/healthz', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  worker:
+    <<: *teamdesk
+    command: ["python", "-m", "production", "worker"]
+    stop_grace_period: 90s
+  openwa:
+    image: rmyndharis/openwa:latest
+    profiles: ["openwa"]
+    restart: unless-stopped
+    environment:
+      AUTO_START_SESSIONS: "true"
+      ENGINE_TYPE: "${OPENWA_ENGINE:-whatsapp-web.js}"
+    ports:
+      - "127.0.0.1:2785:2785"
+    stop_grace_period: 90s
+    volumes:
+      - openwa-data:/app/data
+    networks:
+      - teamdesk
+  openwa-bootstrap:
+    build: .
+    profiles: ["openwa"]
+    depends_on:
+      - openwa
+    restart: unless-stopped
+    user: "0:0"
+    command: ["python", "-m", "openwa_bootstrap"]
+    network_mode: none
+    volumes:
+      - openwa-data:/openwa-data:ro
+      - openwa-managed:/openwa-managed
+
+networks:
+  teamdesk:
+    ipam:
+      config:
+        - subnet: "172.30.152.0/24"
+volumes:
+  workspaces:
+  proxy-data:
+  openwa-data:
+  openwa-managed:

@@ -1,0 +1,11 @@
+data
+*.sqlite3*
+.env*
+__pycache__
+.git
+*.pem
+*.key
+android
+*.apk
+*.mp4
+*.jks
