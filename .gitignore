@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.saas.example
+data/
+__pycache__/
+*.pyc
+android/signing/
+*.apk
