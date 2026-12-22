@@ -1037,11 +1037,11 @@ class TaskTest(Workspaces):
         first = self.offered(ASHA)
         self.assertEqual(first["labels"], ["Assign", "Cancel"])
         self.say(ASHA, "Assign Meera to print the banners")
-        self.assertEqual(self.tap(ASHA, "Assign", first), "That draft isn’t waiting any more.")
-        self.assertEqual(self.tap(ASHA, "Cancel", first), "That draft isn’t waiting any more.")
+        self.assertEqual(self.tap(ASHA, "Assign", first), "That isn’t waiting for an answer any more.")
+        self.assertEqual(self.tap(ASHA, "Cancel", first), "That isn’t waiting for an answer any more.")
         second = self.offered(ASHA)
         self.assertEqual(self.tap(ASHA, "Assign", second), "Task #1 assigned.")
-        self.assertEqual(self.tap(ASHA, "Assign", second), "That draft isn’t waiting any more.")
+        self.assertEqual(self.tap(ASHA, "Assign", second), "That isn’t waiting for an answer any more.")
         self.assertEqual((self.details(1)["title"], self.details(1)["assignee"]), ("print the banners", "Meera Patel"))
         # Approving from the first message must not approve work that was sent again since.
         task = self.task(reviewer=ASHA)
@@ -1074,6 +1074,68 @@ class TaskTest(Workspaces):
         self.assertIn("My tasks", self.say(RAVI, "Back to it"))
         with self.db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM task_history WHERE note IS NOT NULL").fetchone()[0], 0)
+
+    def test_no_word_has_to_be_typed(self):
+        """Messages with buttons don't also ask for a fixed word, which stays in the version for when buttons can't be sent."""
+        def asked(staff, *labels):
+            message = self.offered(staff)
+            ask = json.loads(message["choices"])["ask"]
+            self.assertEqual(message["labels"], list(labels))
+            self.assertNotRegex(ask, "“(?!Ravi)|(?i:reply|send) .*(?:confirm|cancel|no deadline)")
+            self.assertIn("“", message["body"])
+            return ask
+        task = self.task()
+        given = self.offered(RAVI)
+        for _ in range(2):
+            self.tap(RAVI, "Write an update", given)
+            self.assertEqual(asked(RAVI, "Cancel"), f"What’s your update on task #{task}? Send it as your next message.")
+            self.clock(22, 14, self.at.minute + 1)
+        with self.db() as db:
+            earlier = dict(db.execute("SELECT * FROM outbox WHERE body LIKE 'What’s your update%' ORDER BY id").fetchone())
+        self.say(RAVI, "yes")
+        self.assertEqual(asked(RAVI, "Cancel"), f"Send your message about task #{task}.")
+        self.assertEqual(self.tap(RAVI, "Cancel", earlier | {"labels": ["Cancel"]}), "Nothing was sent.")  # Asked twice, cancelled from the first.
+        self.assertIn("My tasks", self.say(RAVI, "Nearly there"))  # So this isn't taken as the update.
+        self.assertEqual(self.tap(RAVI, "Cancel", earlier | {"labels": ["Cancel"]}), "That isn’t waiting for an answer any more.")
+        self.assertEqual(self.details(task)["history"][-1]["note"], None)
+        self.say(RAVI, f"task {task} check 4")
+        self.assertEqual(asked(RAVI, "See checklist"), f"Task #{task} has 0 checklist items.")
+        self.say(RAVI, "my agenda")
+        self.assertIn("1 other open task.", asked(RAVI, "My tasks"))
+        self.assertIn("Design the poster", self.tap(RAVI, "My tasks"))
+        self.say(RAVI, "stop updates")
+        asked(RAVI, "Start updates")
+        self.assertIn("updates are on", self.tap(RAVI, "Start updates"))
+        asked(RAVI, "Stop updates")
+
+        self.task(reviewer=ASHA)
+        self.tap(RAVI, "Send for review", self.offered(RAVI, "task"))
+        self.tap(ASHA, "Request changes", self.offered(ASHA, "task_review"))
+        asked(ASHA, "Cancel")
+        self.assertEqual(self.tap(ASHA, "Cancel"), "Nothing was sent.")
+        self.assertEqual(self.details(2)["review"], "pending")
+        self.say(ASHA, "my agenda")
+        self.assertNotIn("Team agenda", json.loads(self.offered(ASHA)["choices"])["ask"])
+        self.assertIn("Send “Team agenda”", self.offered(ASHA)["body"])
+        self.say(ASHA, "Ask Meera to call the bank by 2 pm today")
+        self.assertIn("already passed", json.loads(self.offered(ASHA)["choices"])["ask"])
+        self.assertEqual(self.offered(ASHA)["labels"], ["No deadline", "Cancel"])
+        self.assertIn("Task draft for Meera", self.tap(ASHA, "No deadline"))
+        self.say(ASHA, "Ask Meera to call the bank every day")
+        self.assertEqual(self.offered(ASHA)["labels"], ["Cancel"])
+        self.assertNotIn("no deadline", self.offered(ASHA)["body"])
+        self.assertEqual(self.tap(ASHA, "Cancel"), "Task draft cancelled.")
+
+        self.say(RAVI, "in")
+        working = self.offered(RAVI)
+        self.say(RAVI, "out")
+        self.clock(23, 10)
+        with self.db() as db:
+            app.log_chat(db, RAVI, "bot", "Are you in today?", self.at, "team")  # A tap is answered during a conversation too.
+        self.assertIn("earlier day", self.tap(RAVI, "Check out", working))
+        self.assertEqual(asked(RAVI, "See today’s options"), "That was for an earlier day.")
+        self.tap(RAVI, "See today’s options")
+        self.assertEqual(self.offered(RAVI)["labels"], ["Check in", "My tasks", "My agenda"])
 
     def test_attendance_by_tapping(self):
         self.say(RAVI, "hi")

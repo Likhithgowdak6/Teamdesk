@@ -334,10 +334,12 @@ def set_updates(db, actor, wanted, at):
     """Someone's own choice about automatic messages, which nobody else can override."""
     db.execute("UPDATE staff SET alerts=? WHERE id=?", ("on" if wanted else "off", actor["id"]))
     if wanted:
-        return "WhatsApp updates are on. Send “Stop updates” at any time to turn them off."
+        return tappable("WhatsApp updates are on.", [option("Stop updates", "stop updates")],
+                        "WhatsApp updates are on. Send “Stop updates” at any time to turn them off.")
     db.execute("UPDATE outbox SET status='blocked',detail='Recipient turned off updates.' "
                "WHERE staff=? AND status='pending' AND kind NOT IN ('reply','document')", (actor["id"],))
-    return "WhatsApp updates are off. You’ll still get replies to your own messages. Send “Start updates” to turn them back on."
+    ask = "WhatsApp updates are off. You’ll still get replies to your own messages."
+    return tappable(ask, [option("Start updates", "start updates")], f"{ask} Send “Start updates” to turn them back on.")
 
 
 def add_staff(db, actor, data):
@@ -1560,12 +1562,14 @@ def agenda(db, actor, at, team=False, automatic=False):
         if automatic:
             return None
         rest = f"{len(mine)} other open task{'' if len(mine) == 1 else 's'}" if mine else "no open tasks"
-        lines.append(f"Nothing is overdue, due today or awaiting review. {'The team has' if team else 'You have'} {rest}."
-                     + (f" Send “{'Team' if team else 'My'} tasks” to see them." if mine else ""))
-    elif not team and actor["role"] in MANAGERS:
-        lines.append("Send “Team agenda” for everyone’s tasks.")
+        lines.append(f"Nothing is overdue, due today or awaiting review. {'The team has' if team else 'You have'} {rest}.")
+        ask, whose = "\n".join(lines), "Team" if team else "My"
+        return tappable(ask, [option(f"{whose} tasks", f"{whose} tasks")], f"{ask} Send “{whose} tasks” to see them.") if mine else ask
     listed = {task["id"]: task for _, tasks, _ in sections for task in tasks[:8]}
-    return open_a_task(db, actor, "\n".join(lines), list(listed.values()))
+    message = open_a_task(db, actor, "\n".join(lines), list(listed.values()))
+    if not team and actor["role"] in MANAGERS:  # The menu has a button for it.
+        message = tappable(message.ask, message.options, f"{message}\nSend “Team agenda” for everyone’s tasks.", message.short)
+    return message
 
 
 NO_DRAFT = "You have no task or ledger draft to confirm or cancel."
@@ -1588,14 +1592,18 @@ def save_draft(db, actor, draft):
 
 
 def draft_id(draft):
-    """Identifies exactly this draft, so an answer to an older one can't settle it."""
-    return hashlib.sha256(json.dumps(draft).encode()).hexdigest()[:16]
+    """Identifies exactly this draft, so an answer to an older one can't settle it. When it was asked makes no difference."""
+    return hashlib.sha256(json.dumps({key: value for key, value in draft.items() if key != "at"}).encode()).hexdigest()[:16]
 
 
 def draft_question(draft, ask, choices, ending):
     """Ask about a draft. `ending` says how to answer by typing."""
     current = draft_id(draft)
     return tappable(ask, [option(label, command, draft=current) for label, command in choices], f"{ask}{ending}")
+
+
+def note_question(draft, ask):
+    return tappable(f"{ask}.", [option("Cancel", "cancel", draft=draft_id(draft))], f"{ask}, or “cancel”.")
 
 
 def ask_note(db, actor, what, task_id, at, seen=None, sent=None):
@@ -1607,8 +1615,9 @@ def ask_note(db, actor, what, task_id, at, seen=None, sent=None):
         task, question = get_task(db, actor, task_id), "What’s your update on"
         if task["status"] == "completed":
             raise Problem("This task is already complete.")
-    save_draft(db, actor, {"type": "note", "what": what, "task": task["id"], "seen": seen, "at": stamp(at)})
-    return f"{question} task #{task['id']}? Send it as your next message, or “cancel”."
+    draft = {"type": "note", "what": what, "task": task["id"], "seen": seen, "at": stamp(at)}
+    save_draft(db, actor, draft)
+    return note_question(draft, f"{question} task #{task['id']}? Send it as your next message")
 
 
 def note_wanted(db, actor, message, at):
@@ -1738,9 +1747,9 @@ def draft_task(db, actor, people, member, text, at, spoken=None):
     if len(due) > 1:
         draft["ask"].append({"field": "due", "text": "Which deadline do you mean?", "options": [[value, when(value)] for value in due[:4]]})
     elif found["unclear"] and not due:
-        draft["ask"].append({"field": "due", "text": f"I’m not sure about the deadline. {WHEN_HINT}, or “no deadline”."})
+        draft["ask"].append({"field": "due", "text": f"I’m not sure about the deadline. {WHEN_HINT}."})
     elif due and parse(due[0]) <= at:
-        draft["ask"].append({"field": "due", "text": f"{when(due[0])} has already passed. {WHEN_HINT}, or “no deadline”."})
+        draft["ask"].append({"field": "due", "text": f"{when(due[0])} has already passed. {WHEN_HINT}."})
     elif due:
         draft["due"] = due[0]
     elif draft["repeat"]:
@@ -1763,8 +1772,9 @@ def draft_text(db, draft):
         if options:
             choices = [(label, str(number)) for number, (_, label) in enumerate(question["options"], 1)]
             return draft_question(draft, ask, [*choices, ("Cancel", "cancel")], "\n".join(["", *options, "Reply with a number, or “cancel”."]))
-        choices = [("No deadline", "no deadline"), ("Cancel", "cancel")] if question["field"] == "due" and not draft["repeat"] else []
-        return draft_question(draft, ask, choices, "")
+        optional = question["field"] == "due" and not draft["repeat"]
+        return draft_question(draft, ask, [*([("No deadline", "no deadline")] if optional else []), ("Cancel", "cancel")],
+                              " You can also reply “no deadline” or “cancel”." if optional else " You can also reply “cancel”.")
     lines = [f"Task draft for {person(db, draft['staff'])['name']}", draft["title"]]
     if draft["due"]:
         lines.append(f"Due {when(draft['due'])}")
@@ -1836,7 +1846,7 @@ def settle_draft(db, actor, confirmed, at):
     draft = json.loads(row["data"])
     kind = draft.get("type", "task")
     if kind == "note" and confirmed:
-        return f"Send your message about task #{draft['task']}, or “cancel”."
+        return note_question(draft, f"Send your message about task #{draft['task']}")
     if not confirmed:
         reply = {"ledger": "Ledger draft cancelled.", "reassign": "Nothing changed.", "note": "Nothing was sent."}.get(kind, "Task draft cancelled.")
     elif kind == "ledger":
@@ -1846,7 +1856,7 @@ def settle_draft(db, actor, confirmed, at):
         reply = f"Task #{draft['task']} reassigned to {member['name']}."
     else:
         if draft.get("due") and parse(draft["due"]) <= at:
-            draft["ask"] = [{"field": "due", "text": f"{when(draft['due'])} has already passed. {WHEN_HINT}, or “no deadline”."}]
+            draft["ask"] = [{"field": "due", "text": f"{when(draft['due'])} has already passed. {WHEN_HINT}."}]
             save_draft(db, actor, draft)
         if draft.get("ask"):
             return draft_text(db, draft)
@@ -1959,10 +1969,11 @@ def tapped_command(db, actor, answer, at, sent):
     row = db.execute("SELECT data FROM drafts WHERE staff=?", (actor["id"],)).fetchone()
     draft = json.loads(row["data"]) if row else None
     if "draft" in answer and (draft is None or draft_id(draft) != answer["draft"]):
-        raise Problem("That draft isn’t waiting any more.")
+        raise Problem("That isn’t waiting for an answer any more.")
     if answer.get("day", at.date().isoformat()) != at.date().isoformat():
-        raise Problem("That was for an earlier day. Send “menu” to see today’s options.")
-    if draft and draft.get("type") == "note":  # They chose something else instead of writing it.
+        raise Problem(tappable("That was for an earlier day.", [option("See today’s options", "menu")],
+                               "That was for an earlier day. Send “menu” to see today’s options."))
+    if draft and draft.get("type") == "note" and answer["command"] != "cancel":  # They chose something else instead of writing it.
         db.execute("DELETE FROM drafts WHERE staff=?", (actor["id"],))
     if "item" in answer:
         check_item(db, actor, answer["task"], answer["item"], True, at)
@@ -1980,6 +1991,8 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
     key = normalized.casefold()
     if key in ATTENDANCE:
         return attendance_reply(db, actor, ATTENDANCE[key], at)
+    if key in {"menu", "help"}:
+        return menu(db, actor, at)
     if key == "keep working":
         return "OK, your shift is still running."
     if key in {"daily summary", "team summary", "today's summary"}:
@@ -2015,7 +2028,9 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
         items = checklist_items(db, task["id"])
         if match[2]:
             if not 0 < int(match[3]) <= len(items):
-                raise Problem(f"Task #{task['id']} has {len(items)} checklist items. Send “Task {task['id']} checklist” to see them.")
+                ask = f"Task #{task['id']} has {len(items)} checklist items."
+                raise Problem(tappable(ask, [option("See checklist", f"task {task['id']} checklist")],
+                                       f"{ask} Send “Task {task['id']} checklist” to see them."))
             check_item(db, actor, task["id"], items[int(match[3]) - 1]["id"], not match[2].startswith("un"), at)
         return checklist_reply(db, actor, task)
     match = re.fullmatch(r"task\s*#?(\d{1,10})(?: details?)?", key)
@@ -2189,14 +2204,14 @@ def handle_chat(db, actor, message, at, channel="demo", parsed_command=None, par
             reply = chat_command(db, actor, parsed_command or message, at, sent)
     except Problem as error:
         db.execute("ROLLBACK TO chat_action")
-        reply = str(error)
+        reply = error.args[0]  # Unlike str(error), this keeps its answers.
     finally:
         db.execute("RELEASE chat_action")
     if channel != "whatsapp":
         log_chat(db, actor["id"], "bot", reply, at, channel)
         return reply
     # Someone answering a colleague's message ("ok, coming") should not get the command list back.
-    if (reply in {command_help(actor), NO_DRAFT} and message.casefold().rstrip(".!?") not in {"help", "menu"}
+    if (not tapped and reply in {command_help(actor), NO_DRAFT} and message.casefold().rstrip(".!?") not in {"help", "menu"}
             and in_conversation(db, actor["id"], at)):
         return None
     document = re.match(r"Document #([0-9]+) ready:", reply)
