@@ -360,7 +360,7 @@ function projectsPage() {
   return header("Projects", "Group work by project or client, and keep tasks you assign often as templates.",
     button("New template", "template-new", "plus") + button("New project", "project-new", "plus", "primary"))
     + `<div class="stack">${panel("Active projects", active.length ? `<ul class="list">${active.map(row).join("")}</ul>`
-      : empty("No projects yet. Tasks work without one, so add a project when you want to group them."))}
+      : empty("No active projects. Tasks work without one, so add a project when you want to group them."))}
     ${archived.length ? `<details class="panel guide"><summary>Archived projects · ${archived.length}</summary><ul class="list">${archived.map(row).join("")}</ul></details>` : ""}
     ${panel("Task templates", templates.length ? `<ul class="list">${templates.map(templateRow).join("")}</ul>`
       : empty("No templates yet. Create one here, or open a task and choose Save as template."))}</div>`;
@@ -1142,7 +1142,8 @@ document.addEventListener("click", async event => {
 
 document.addEventListener("submit", async event => {
   const form = event.target;
-  if (!form.id) return;
+  const formId = form.getAttribute("id");  // form.id would be the hidden "id" field in forms that have one.
+  if (!formId) return;
   event.preventDefault();
   const fields = new FormData(form);
   const values = Object.fromEntries(fields);
@@ -1151,18 +1152,18 @@ document.addEventListener("submit", async event => {
   if (errorElement) errorElement.hidden = true;
   submit.disabled = true;
   try {
-    if (form.id === "login-form") {
+    if (formId === "login-form") {
       await api(`/api/${state.authMode || "login"}`, values);
       if (location.hash.startsWith("#google-")) history.replaceState(null, "", "/");
       state.authMode = "login";
       await reload();
       await navigate();
-    } else if (form.id === "range-form") {
+    } else if (formId === "range-form") {
       if (values.from > values.to) throw new Error("The end date must follow the start date.");
       const previous = [state.from, state.to];
       [state.from, state.to] = [values.from, values.to];
       try { await refresh(); } catch (error) { [state.from, state.to] = previous; throw error; }
-    } else if (form.id === "chat-form") {
+    } else if (formId === "chat-form") {
       await api("/api/chat", values);
       if (form.isConnected) {
         const data = await api(`/api/workspace?${rangeQuery()}`);
@@ -1172,7 +1173,7 @@ document.addEventListener("submit", async event => {
           form.elements.message.focus();
         }
       }
-    } else if (form.id === "message-form") {
+    } else if (formId === "message-form") {
       const staff = state.chatWith;
       const messages = await api("/api/messages", { staff, message: values.message });
       if (state.chatWith === staff) {
@@ -1182,7 +1183,7 @@ document.addEventListener("submit", async event => {
         if (wide.matches) form.elements.message.focus();
       }
       await updateInbox();
-    } else if (form.id === "settings-form") {
+    } else if (formId === "settings-form") {
       values.weekly_off = fields.getAll("weekly_off").map(Number);
       values.holidays = values.holidays.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       values.auto_checkout = fields.has("auto_checkout");
@@ -1191,27 +1192,27 @@ document.addEventListener("submit", async event => {
       await api("/api/settings", values);
       await refresh();
       notify("Work schedule saved.");
-    } else if (form.id === "task-note") {
+    } else if (formId === "task-note") {
       await api("/api/task-note", { id: Number(values.id), note: values.note });
       await taskDetails(Number(values.id));
       notify("Progress update saved.");
-    } else if (form.id === "invite-form") {
+    } else if (formId === "invite-form") {
       const result = await api("/api/invite", { email: values.email, staff: Number(values.staff) });
       openDialog("Invitation created", `<div class="form-grid"><p class="help">Share this one-time code privately with the team member. It expires in 24 hours.</p>
         <input class="control" aria-label="Invite code" readonly value="${esc(result.invite)}"></div>`);
-    } else if (form.id === "provider-number") {
+    } else if (formId === "provider-number") {
       await api("/api/whatsapp/connect/number", values);
       await refresh();
       notify("WhatsApp configuration saved.");
-    } else if (form.id === "document-form") {
+    } else if (formId === "document-form") {
       await api("/api/documents", { title: values.title, content: await readDocument(values.file) });
       modal.close();
       await refresh();
       notify("PDF saved.");
     } else {
-      const [endpoint, message] = formActions[form.id];
+      const [endpoint, message] = formActions[formId];
       if (values.staff) values.staff = Number(values.staff);
-      await api(endpoint, formValues[form.id] ? formValues[form.id](values, form) : values);
+      await api(endpoint, formValues[formId] ? formValues[formId](values, form) : values);
       modal.close();
       await refresh();
       notify(message);

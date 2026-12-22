@@ -117,7 +117,7 @@ For optional AI bookkeeping, set `TEAMDESK_AI_BOOKKEEPING=1` and `OPENAI_API_KEY
 
 ## Optional WhatsApp notices
 
-The owner chooses these under **Settings → WhatsApp notices**. All of them start off, and each goes only to people ticked there as having agreed.
+The owner chooses these under **Settings → Optional WhatsApp notices**. All of them start off, and each goes only to people ticked there as having agreed.
 
 | Notice | When it is sent |
 | --- | --- |
