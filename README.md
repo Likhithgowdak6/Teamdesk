@@ -90,6 +90,11 @@ Managers and owners can assign tasks and see team records. Employees have access
 | `Ask Rahul to finish the revised proposal by 5 tomorrow` | Draft an assignment. Reply `confirm` to notify Rahul. For times, include AM or PM when the meaning matters. |
 | `Task 5 started`, `Task 5 update: Draft sent`, `Task 5 paused`, `Task 5 done` | Update progress and track the time spent in Started. A plain `complete` works when you have one open task. |
 | `Ask Rahul to send the stock report by Friday at 5 pm weekly` | Create a weekly schedule. The task detail view lets a manager stop future occurrences. Daily and monthly schedules also work. |
+| `My agenda`, `Team agenda` | See what is overdue, due today and awaiting review. The team version is for managers and owners. |
+| `Reassign task 5 to Rahul Sharma` | Check who the task moves from and to, then reply `confirm`. |
+| `Task 5 checklist`, `Task 5 check 2`, `Task 5 uncheck 2` | Read a checklist, or tick items on your own task. |
+| `Approve task 5`, `Request changes on task 5: Attach the revised file` | Decide on work sent to you for review. |
+| `Stop updates`, `Start updates` | Turn automatic WhatsApp messages to you off or on. |
 | `Daily summary`, `My attendance last week`, `Team attendance this month` | Read current work and attendance summaries. Use `for YYYY-MM-DD to YYYY-MM-DD` for a custom attendance range. |
 | `Remind me to call the client at 10 tomorrow` | Set a personal reminder. Weekdays and relative times such as `in 30 minutes` also work. |
 | `Get document GST certificate` | Retrieve an owner-only PDF by name. Use `My documents` to list IDs. |
@@ -100,6 +105,45 @@ At shift end, Teamdesk can send the owner a daily summary and prompt staff to up
 Upload PDFs up to 4 MB in **Documents**, or forward a PDF to the WhatsApp bot with the caption `Save document as GST certificate`. OpenWA must include the PDF inline for a WhatsApp upload. Larger or omitted files can be uploaded through the dashboard. Documents are available to the owner only.
 
 For optional AI bookkeeping, set `TEAMDESK_AI_BOOKKEEPING=1` and `OPENAI_API_KEY` in live mode, then send a message starting with `Book`. For example, send `Book I spent 850 rupees on stationery`. Teamdesk sends that statement to OpenAI to extract a draft, and saves the ledger entry after your confirmation. The ledger records INR receipts and payments and exports CSV. It does not calculate tax or run payroll.
+
+## Projects, checklists and reviews
+
+- **Projects** group tasks, with an optional client label. Owners and managers create, edit and archive them. An archived project keeps its tasks and takes no new ones. Tasks without a project work as before.
+- **Tasks** has a board, a filtered list and, for managers, a workload view. Each open task is counted once at most as awaiting review, overdue or due today, so the counts agree on every screen, in exports and in agendas. The task export keeps its original columns first and adds the new ones after them.
+- **Checklists** belong to one task. Managers edit the items, and only the person assigned ticks them. Ticking never completes the task. Each occurrence of a recurring task starts with a clear checklist.
+- **Templates** save a task name, instructions, priority and checklist to start new tasks from. Changing a template leaves existing tasks alone.
+- **Review** is chosen per task by naming an owner or manager. When the work is marked done, its timer stops and it waits for that person. Approving completes it. Requesting changes needs a note and sends it back. The status values stay the same, and the review state is shown and exported separately.
+- **Reassigning** an open task keeps its history and the time already recorded. If the timer was running, it pauses until the new person starts.
+
+## Optional WhatsApp notices
+
+The owner chooses these under **Settings → WhatsApp notices**. All of them start off, and each goes only to people ticked there as having agreed.
+
+| Notice | When it is sent |
+| --- | --- |
+| Morning agenda | Once each working day at the chosen time, to people with something due, overdue or awaiting review. |
+| Reminder before a deadline | Once per deadline. It is skipped when the task or its deadline was given inside that window. The existing nudge at the deadline is separate. |
+| Overdue alert | Once per missed deadline, during working hours, to the task's reviewer or else to the manager chosen in Settings. |
+
+Anyone can send `Stop updates`. This also stops assignment and deadline messages to them, and an owner can't turn those back on. They still get answers to their own messages. On Meta connections, messages outside the 24-hour service window need the approved template described above.
+
+## Writing tasks your own way
+
+Commands are read by fixed rules on your own server. Task requests can also be informal, in English, Hindi or Kannada, typed in their own script or in English letters:
+
+- `Meera should send the report by tomorrow at 5 pm`
+- `मीरा को कल शाम 5 बजे तक रिपोर्ट भेजने के लिए कहो` or `Meera ko kal shaam 5 baje tak report bhejne ko bolo`
+- `ಮೀರಾಗೆ ನಾಳೆ ಸಂಜೆ 5 ಗಂಟೆಗೆ ವರದಿ ಕಳುಹಿಸಲು ಹೇಳಿ` or `Meera ge naale sanje 5 gantege report kaluhisalu heli`
+
+Every request becomes a draft. If a name, deadline or project is unclear, Teamdesk asks before it offers `confirm`, and checks the draft again when it is confirmed. A voice note goes through the same steps once it is transcribed, and the reply starts with what was heard.
+
+For requests the rules can't read, set `TEAMDESK_AI_TASKS=1` together with `OPENAI_API_KEY`. Teamdesk then sends that one message and the current time to OpenAI, without the team list, and accepts only a title, name, deadline, priority and project, which it checks like typed ones. It is off by default. `OPENAI_TASK_MODEL` defaults to `gpt-4.1-mini`.
+
+## Tests
+
+    python -m unittest -v test_saas
+
+The tests need the packages in `requirements-production.txt`. They run offline, with WhatsApp, transcription and AI replies replaced by samples.
 
 ## Existing single-company installations
 
