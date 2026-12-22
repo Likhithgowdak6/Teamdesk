@@ -697,6 +697,12 @@ class TaskTest(Workspaces):
         self.clock(22, 15)
         self.say(RAVI, f"task {task} done")
         self.assertIn("sent for review again", self.say(ASHA, f"Approve task {task}", sent=written))
+        with saas.workspace(self.company), patch.object(openwa, "now", lambda: self.at):  # The gateway was offline for a while.
+            openwa.ingest({"event": "message.received", "sessionId": "s", "data": {
+                "id": "late", "from": "919222233333@c.us", "fromMe": False, "type": "text", "body": f"Approve task {task}",
+                "timestamp": int(written.timestamp())}})
+            whatsapp.process_incoming()
+        self.assertIn("sent for review again", self.sent(ASHA, "reply")[-1])
         self.assertIn("approved and completed", self.say(ASHA, f"Approve task {task}", sent=self.at))
         self.assertIn("already approved", self.say(ASHA, f"Approve task {task}", sent=self.at))
         self.assertIn("doesn’t need a review", self.say(ASHA, f"Approve task {self.task()}"))
@@ -939,6 +945,12 @@ class TaskTest(Workspaces):
         self.assertNotIn("stock", "".join(logs.output))
         with self.db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+
+    def test_message_times(self):
+        moment = self.at - timedelta(minutes=5)
+        for given, expected in ((int(moment.timestamp()), moment), (str(int(moment.timestamp())), moment), (None, self.at), ("x", self.at),
+                                (0, self.at), (int(self.at.timestamp()) + 60, self.at), (int(self.at.timestamp()) * 1000, self.at)):
+            self.assertEqual(app.sent_at(self.at, given), expected, given)
 
     def test_names_match_across_scripts(self):
         people = [{"id": 1, "name": "Rahul Sharma", "phone": "919000000001"}, {"id": 2, "name": "Meera Patel", "phone": "919000000002"},

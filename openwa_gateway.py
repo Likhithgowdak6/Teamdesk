@@ -8,7 +8,7 @@ import re
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from teamdesk import Problem, connection_id, document_filename, now, provider_option, stamp, transaction
+from teamdesk import Problem, connection_id, document_filename, now, provider_option, sent_at, stamp, transaction
 
 URL = os.getenv("OPENWA_URL", "http://127.0.0.1:2785").strip().rstrip("/")
 API_KEY = os.getenv("OPENWA_API_KEY", "").strip()
@@ -152,4 +152,4 @@ def ingest(event):
             kind, body = "note", "Document"
         if staff:
             db.execute("INSERT OR IGNORE INTO inbound(id,staff,kind,body,at,provider,connection_id) VALUES (?,?,?,?,?,'openwa',?)",
-                       (key, staff["id"], kind, body, stamp(now()), connection_id()))
+                       (key, staff["id"], kind, body, stamp(sent_at(now(), message.get("timestamp"))), connection_id()))

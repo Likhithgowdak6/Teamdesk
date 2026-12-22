@@ -149,6 +149,14 @@ def stamp(at):
     return at.isoformat(timespec="seconds")
 
 
+def sent_at(at, seconds):
+    """When a message was written, if its provider says so. It may arrive much later."""
+    try:
+        return min(at, datetime.fromtimestamp(int(seconds), ZONE)) if int(seconds) > 10 ** 9 else at
+    except (TypeError, ValueError, OSError, OverflowError):
+        return at
+
+
 def parse(value):
     return datetime.fromisoformat(value)
 

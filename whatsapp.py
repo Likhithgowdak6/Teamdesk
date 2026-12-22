@@ -14,7 +14,8 @@ from urllib.request import Request, urlopen
 
 import openwa_gateway as openwa
 from teamdesk import (DEMO, MANAGERS, WHATSAPP_PROVIDER, Problem, WORKSPACE, connection_id, document_filename, handle_chat, log_chat,
-                      now, parse, provider, provider_option, person, reply_whatsapp, save_document, stamp, tick, transaction, unrecognized)
+                      now, parse, provider, provider_option, person, reply_whatsapp, save_document, sent_at, stamp,
+                      tick, transaction, unrecognized)
 
 TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 PHONE_ID = os.getenv("WHATSAPP_PHONE_ID", "")
@@ -86,13 +87,8 @@ def ingest(payload):
                         body = json.dumps({"caption": media.get("caption", "")[:120], "id": media.get("id", "")})
                     else:
                         continue
-                    observed = at
-                    try:
-                        observed = min(at, at.fromtimestamp(int(message["timestamp"]), at.tzinfo))
-                    except (KeyError, TypeError, ValueError, OSError, OverflowError):
-                        pass
                     db.execute("INSERT OR IGNORE INTO inbound(id,staff,kind,body,at,connection_id) VALUES (?,?,?,?,?,?)", (
-                        message["id"], staff["id"], kind, body[:1200], stamp(observed), connection_id(),
+                        message["id"], staff["id"], kind, body[:1200], stamp(sent_at(at, message.get("timestamp"))), connection_id(),
                     ))
 
 
