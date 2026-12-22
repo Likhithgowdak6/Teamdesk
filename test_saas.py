@@ -12,10 +12,12 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from cryptography.fernet import Fernet
 
+import answers
 import drafting
 import google_signin
 import openwa_gateway as openwa
@@ -217,8 +219,8 @@ class SaaSTest(Workspaces):
             with app.transaction() as db:
                 messages = app.conversation(db, owner, 3)
                 self.assertEqual([m["status"] for m in messages if m["sender"]], ["accepted"])
-                self.assertEqual([m["body"] for m in messages[-3:]],
-                                 ["Ok, calling now", "help", app.command_help(ravi)])
+                self.assertEqual([m["body"] for m in messages[-3:]], ["Ok, calling now", "help", "What would you like to do?"])
+                self.assertIn("My tasks", messages[-1]["answers"])
         self.assertEqual(self.http("/api/workspace", cookie=cookie)[0]["unread"], 0)
 
     def test_google_sign_in_returns_to_the_android_app(self):
@@ -690,7 +692,7 @@ class TaskTest(Workspaces):
         self.assertIn("Only Asha Rao can review", self.say(OWNER, f"Approve task {task}"))
         self.assertIn("Only Asha Rao can review", self.say(RAVI, f"Approve task {task}"))
         self.assertIn("not found", self.say(MEERA, f"Approve task {task}"))
-        self.assertIn("Say what to change", self.say(ASHA, f"Request changes on task {task}"))
+        self.assertIn("What should change", self.say(ASHA, f"Request changes on task {task}"))
         self.assertEqual(self.say(ASHA, f"Request changes on task {task}: Attach the revised file"), f"Changes requested on task #{task}.")
         self.assertIn("Attach the revised file", self.sent(RAVI, "task_update")[-1])
         written = self.at  # An approval written now but delivered after the next submission was about the older version.
@@ -945,6 +947,255 @@ class TaskTest(Workspaces):
         self.assertNotIn("stock", "".join(logs.output))
         with self.db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+
+    def offered(self, staff, kind=None):
+        """The newest message someone can answer by tapping."""
+        with self.db() as db:
+            row = dict(db.execute("SELECT * FROM outbox WHERE staff=? AND choices IS NOT NULL AND (? IS NULL OR kind=?) ORDER BY id DESC LIMIT 1",
+                                  (staff, kind, kind)).fetchone())
+        return row | {"labels": answers.labels(row["choices"])}
+
+    def vote(self, message, label, **changes):
+        """What the gateway reports after a tap. WhatsApp has rewritten the chat part of the message ID by then."""
+        key = f"3EB0{message['id']:012X}"
+        with self.db() as db:
+            db.execute("UPDATE outbox SET status='accepted',detail=? WHERE id=?", (f"true_111222333@lid_{key}", message["id"]))
+        self.votes = getattr(self, "votes", 0) + 1
+        return {"event": "poll.vote", "sessionId": "s", "data": {
+            "pollMessageId": f"true_9{message['staff']}@c.us_{key}_out", "chatId": "111222333@lid", "voterId": "111222333@lid",
+            "selectedOptions": [label], "timestamp": int(self.at.timestamp()), "timestampMs": int(self.at.timestamp() * 1000) + self.votes} | changes}
+
+    def tap(self, staff, label, message=None, voter=None, event=None):
+        """Tap an answer and return the reply, or None if nothing happened."""
+        message = message or self.offered(staff)
+        self.assertIn(label, message["labels"])
+        with self.db() as db:
+            phone = db.execute("SELECT phone FROM staff WHERE id=?", (voter or staff,)).fetchone()["phone"]
+            before = db.execute("SELECT max(id) FROM outbox").fetchone()[0]
+        event = event or self.vote(message, label)
+        with saas.workspace(self.company), patch.object(openwa, "now", lambda: self.at), patch.object(openwa, "sender_phone", return_value=phone):
+            openwa.ingest(event)
+            whatsapp.process_incoming()
+        with self.db() as db:
+            reply = db.execute("SELECT body FROM outbox WHERE id>? AND staff=? AND kind='reply' ORDER BY id DESC", (before, staff)).fetchone()
+        return reply["body"] if reply else None
+
+    def test_a_task_can_be_done_entirely_by_tapping(self):
+        task = self.task(checklist=["Draft", "Final"])
+        given = self.offered(RAVI)
+        self.assertEqual(given["labels"], ["Start", "Checklist (0 of 2)", "Done", "Write an update"])
+        self.assertIn(f"Reply “task {task} started”", given["body"])  # Typing still works, and is what goes out if a poll can't.
+        self.assertEqual(json.loads(given["choices"])["ask"], f"Task #{task}: Design the poster.")
+        self.assertEqual(self.tap(RAVI, "Start"), f"Task #{task} marked started.")
+        self.assertEqual(self.offered(RAVI)["labels"], ["Pause", "Checklist (0 of 2)", "Done", "Write an update"])
+        self.assertEqual((self.details(task)["status"], self.details(task)["history"][-1]["name"]), ("started", "Ravi Kumar"))
+        self.tap(RAVI, "Checklist (0 of 2)")
+        listed = self.offered(RAVI)
+        self.assertEqual(listed["labels"], ["1. Draft", "2. Final", "Done"])
+        self.assertIn("1 of 2 done", self.tap(RAVI, "1. Draft"))
+        self.assertEqual(self.offered(RAVI)["labels"], ["2. Final", "Done"])
+        self.assertIn("2 of 2 done", self.tap(RAVI, "2. Final", listed))  # The first list still works.
+        self.assertIn("What’s your update", self.tap(RAVI, "Write an update"))
+        self.assertEqual(self.say(RAVI, "Assign new colours to the header."), f"Progress saved on task #{task}.")
+        self.assertEqual(self.details(task)["history"][-1]["note"], "Assign new colours to the header.")
+        self.assertIn("Assign new colours", self.sent(OWNER, "task_update")[-1])
+        self.assertEqual(self.tap(RAVI, "Done"), f"Task #{task} marked completed.")
+        self.assertIn("cannot move", self.tap(RAVI, "Start", given))
+        self.assertEqual(self.details(task)["status"], "completed")
+
+    def test_taps_count_once_and_only_from_the_recipient(self):
+        task = self.task()
+        message = self.offered(RAVI)
+        self.assertIsNone(self.tap(RAVI, "Start", message, voter=MEERA))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start", selectedOptions=[])))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start", selectedOptions=["Something else"])))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start", pollMessageId="true_1@c.us_3EB0FFFFFFFFFFFF")))
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=self.vote(message, "Start") | {"sessionId": "other"}))
+        self.assertEqual(self.details(task)["status"], "assigned")
+        event = self.vote(message, "Start")
+        self.assertEqual(self.tap(RAVI, "Start", message, event=event), f"Task #{task} marked started.")
+        self.assertIsNone(self.tap(RAVI, "Start", message, event=event))  # The gateway delivers at least once.
+        self.assertEqual(self.tap(RAVI, "Done", message), f"Task #{task} marked completed.")  # Changing the answer counts again.
+        # The same vote through the signed callback, and a forged one.
+        other = self.task()
+        event = self.vote(self.offered(RAVI), "Start", voterId="919333344444@c.us")
+        path, raw = f"/webhook/openwa/{self.company['webhook']}", json.dumps(event).encode()
+        self.http(path, raw=raw, expected=401, extra={"HTTP_X_OPENWA_SIGNATURE": "sha256=" + "0" * 64})
+        self.http(path, raw=raw, extra={"HTTP_X_OPENWA_SIGNATURE": "sha256=" + hmac.new(b"w", raw, hashlib.sha256).hexdigest()})
+        with saas.workspace(self.company):
+            whatsapp.process_incoming()
+        self.assertEqual(self.details(other)["status"], "started")
+
+    def test_old_answers_cannot_settle_something_newer(self):
+        self.say(ASHA, "Assign Ravi to book the hall")
+        first = self.offered(ASHA)
+        self.assertEqual(first["labels"], ["Assign", "Cancel"])
+        self.say(ASHA, "Assign Meera to print the banners")
+        self.assertEqual(self.tap(ASHA, "Assign", first), "That draft isn’t waiting any more.")
+        self.assertEqual(self.tap(ASHA, "Cancel", first), "That draft isn’t waiting any more.")
+        second = self.offered(ASHA)
+        self.assertEqual(self.tap(ASHA, "Assign", second), "Task #1 assigned.")
+        self.assertEqual(self.tap(ASHA, "Assign", second), "That draft isn’t waiting any more.")
+        self.assertEqual((self.details(1)["title"], self.details(1)["assignee"]), ("print the banners", "Meera Patel"))
+        # Approving from the first message must not approve work that was sent again since.
+        task = self.task(reviewer=ASHA)
+        self.assertIn("Send for review", self.offered(RAVI)["labels"])
+        self.tap(RAVI, "Send for review")
+        first = self.offered(ASHA, "task_review")
+        self.assertEqual(first["labels"], ["Approve", "Request changes", "Details"])
+        self.assertIn("What should change", self.tap(ASHA, "Request changes", first))
+        self.assertEqual(self.say(ASHA, "Give Ravi’s logo more space."), f"Changes requested on task #{task}.")
+        self.assertIn("Give Ravi’s logo more space.", self.offered(RAVI, "task_update")["body"])
+        self.clock(22, 15)
+        self.tap(RAVI, "Send for review", self.offered(RAVI, "task_update"))
+        self.assertIn("sent for review again", self.tap(ASHA, "Approve", first))
+        self.assertIn("awaiting review", self.tap(ASHA, "Details", self.offered(ASHA, "task_review")))
+        self.assertIn("approved and completed", self.tap(ASHA, "Approve"))
+
+    def test_a_note_is_only_taken_from_the_next_message(self):
+        task = self.task()
+        self.tap(RAVI, "Write an update")
+        self.assertEqual(self.say(RAVI, "cancel"), "Nothing was sent.")
+        self.tap(RAVI, "Write an update", self.offered(RAVI, "task"))
+        self.assertIn("marked started", self.say(RAVI, f"task {task} started"))  # A command replaces the question.
+        self.assertIn("My tasks", self.say(RAVI, "Nearly there"))
+        self.tap(RAVI, "Write an update", self.offered(RAVI, "task"))
+        self.tap(RAVI, "Done", self.offered(RAVI, "task"))
+        self.assertIn("My tasks", self.say(RAVI, "All finished"))
+        self.task()
+        self.tap(RAVI, "Write an update")
+        self.clock(22, 15, 31)
+        self.assertIn("My tasks", self.say(RAVI, "Back to it"))
+        with self.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM task_history WHERE note IS NOT NULL").fetchone()[0], 0)
+
+    def test_attendance_by_tapping(self):
+        self.say(RAVI, "hi")
+        self.assertEqual(self.offered(RAVI)["labels"], ["Check in", "My tasks", "My agenda"])
+        self.assertIn("Checked in", self.tap(RAVI, "Check in"))
+        working = self.offered(RAVI)
+        self.assertEqual(working["labels"], ["My tasks", "Start break", "Check out"])
+        self.assertIn("Break started", self.tap(RAVI, "Start break"))
+        self.assertEqual(self.offered(RAVI)["labels"], ["Back from break", "Check out"])
+        self.assertIn("Break ended", self.tap(RAVI, "Back from break"))
+        self.assertIn("Your shift ends at 06:30 PM", self.tap(RAVI, "Check out"))  # A slip here couldn't be undone.
+        self.assertEqual(self.tap(RAVI, "Keep working"), "OK, your shift is still running.")
+        self.assertIn("Checked out", self.tap(RAVI, "Yes, check out", self.offered(RAVI)))
+        self.clock(23, 10)
+        self.say(RAVI, "in")
+        self.assertIn("earlier day", self.tap(RAVI, "Check out", working))
+
+    def test_scheduled_messages_can_be_answered_by_tapping(self):
+        task = self.task(due="2026-12-22T15:00")
+        self.http("/api/reminders", {"title": "Call the client", "due": "2026-12-22T15:00"}, self.owner)
+        self.clock(22, 15, 1)
+        self.tick()
+        self.assertEqual(self.offered(RAVI, "task_due")["labels"], ["Done", "Start now", "I need help", "Write an update"])
+        self.tap(RAVI, "I need help")
+        self.assertIn("I need help with this", self.sent(OWNER, "task_update")[-1])
+        self.say(RAVI, f"task {task} started")
+        self.assertIn("I’ll remind you again on 22 Dec at 04:01 PM", self.tap(OWNER, "In 1 hour", self.offered(OWNER, "reminder")))
+        self.clock(22, 16, 2)
+        self.tick()
+        self.assertEqual(len(self.sent(OWNER, "reminder")), 1)
+        self.assertIn("marked done", self.tap(OWNER, "Done", self.offered(OWNER, "reminder")))
+        self.clock(23, 18, 31)
+        self.tick()
+        asked = self.offered(RAVI, "task_followup")
+        self.assertEqual(asked["labels"], ["Done", "Still working on it", "I need help", "Write an update"])
+        self.assertIn("Progress saved", self.tap(RAVI, "Still working on it", asked))
+        self.assertEqual(self.offered(OWNER, "daily_summary")["labels"], ["Team tasks", "Team agenda"])
+        self.task(title="Print the banners")
+        self.say(RAVI, "my tasks")
+        self.assertEqual(self.offered(RAVI)["labels"], ["#2 Print the banners", "#1 Design the poster"])
+        self.assertIn("Ravi Kumar · started", self.tap(RAVI, "#1 Design the poster"))
+        self.say(RAVI, "done")
+        self.assertIn("completed", self.tap(RAVI, "#1 Design the poster"))
+        with self.db() as db:  # Whatever was sent has to be something WhatsApp accepts.
+            for row in db.execute("SELECT choices FROM outbox WHERE choices IS NOT NULL").fetchall():
+                question, labels, _ = answers.poll(row["choices"])
+                self.assertTrue(0 < len(question) <= 255 and 2 <= len(labels) <= 12 and len(set(labels)) == len(labels))
+                self.assertTrue(all(0 < len(label) <= 100 for label in labels))
+
+    def test_polls_fall_back_to_text(self):
+        calls, hooks = [], [{"id": "h", "active": True, "url": "https://t/webhook/openwa/x", "events": ["message.received"]}]
+        refuse = {}
+
+        def call(path, payload=None, *, idempotency_key=None, timeout=15, method=None, kind=dict):
+            calls.append((method or ("POST" if payload else "GET"), path, payload, idempotency_key))
+            if path in refuse:
+                raise HTTPError("http://gateway", refuse[path], "", None, None)
+            if path == "webhooks":
+                return [dict(hook) for hook in hooks]
+            if path == "webhooks/h":
+                hooks[0]["events"] = payload["events"]
+                return {}
+            return {"messageId": f"true_1@c.us_3EB0{len(calls):012X}"}
+
+        def deliver():
+            calls.clear()
+            with saas.workspace(self.company), patch.object(openwa, "call", side_effect=call):
+                whatsapp.deliver()
+            return [entry[:3] for entry in calls if entry[1].startswith("messages/")]
+
+        openwa.LISTENING.clear()
+        self.addCleanup(openwa.LISTENING.clear)
+        self.task()
+        (method, path, poll), = deliver()
+        self.assertEqual((path, poll["name"], poll["options"]), ("messages/send-poll", "Task #1: Design the poster.", ["Start", "Done", "Write an update"]))
+        self.assertEqual(hooks[0]["events"], ["message.received", "poll.vote"])  # An older connection now reports taps.
+        self.task(description="Use the new logo.\n" * 30)
+        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-text", "messages/send-poll"])
+        self.assertEqual(calls[-1][2]["name"], "Task #2: choose an answer")
+        self.assertNotIn("webhooks", [entry[1] for entry in calls])
+        self.assertEqual(len({entry[3] for entry in calls}), 2)
+        refuse["messages/send-poll"] = 501
+        self.task()
+        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-poll", "messages/send-text"])
+        self.assertIn("Reply “task 3 started”", calls[-1][2]["text"])
+        refuse["messages/send-poll"] = 503  # Not ready yet, so the poll itself is tried again later.
+        self.task()
+        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-poll"])
+        self.assertEqual(len(self.sent(RAVI, "task")), 1)
+        openwa.LISTENING.clear()
+        refuse = {"webhooks": 403}
+        self.clock(22, 14, 40)
+        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-text"])  # Taps wouldn't be reported.
+        self.assertEqual(self.sent(RAVI, "task"), [])
+        openwa.LISTENING.clear()
+        refuse, hooks[0]["url"] = {}, "https://elsewhere.example/hook"
+        self.task()
+        self.assertEqual([path for _, path, _ in deliver()], ["messages/send-text"])
+
+    def test_buttons_on_meta(self):
+        meta = self.company | {"provider": "meta", "connection_id": "m", "credentials": {
+            "phone_id": "77", "token": "t", "app_secret": "a", "template": "", "template_language": "en"}}
+        self.company = meta
+        task = self.task(checklist=["Draft"])
+        self.task(title="Print")
+        with self.db() as db:
+            rows = [dict(row) | {"phone": "919333344444", "last_message": app.stamp(self.at)} for row in db.execute(
+                "SELECT * FROM outbox WHERE staff=? ORDER BY id", (RAVI,))]
+            db.execute("UPDATE outbox SET provider='meta',connection_id='m',detail='wamid.'||id")
+        with saas.workspace(meta):
+            listed, buttons = (whatsapp.delivery_payload(row, self.at)["interactive"] for row in rows)
+            self.assertEqual([row["title"] for row in listed["action"]["sections"][0]["rows"]], ["Start", "Checklist (0 of 1)", "Done", "Write an update"])
+            self.assertEqual([button["reply"]["title"] for button in buttons["action"]["buttons"]], ["Start", "Done", "Write an update"])
+            self.assertIsNone(whatsapp.delivery_payload(rows[0] | {"last_message": None}, self.at))  # Outside the 24-hour window.
+
+            def press(sender, key, question=rows[0]["id"], number="0"):
+                whatsapp.ingest({"entry": [{"changes": [{"value": {"metadata": {"phone_number_id": "77"}, "messages": [{
+                    "from": sender, "id": key, "type": "interactive", "timestamp": str(int(self.at.timestamp())),
+                    "context": {"id": f"wamid.{question}"}, "interactive": {"type": "list_reply", "list_reply": {"id": number, "title": "Start"}}}]}}]}]})
+                whatsapp.process_incoming()
+
+            press("919444455555", "a")
+            press("919333344444", "b", number="9")
+            press("919333344444", "c", question=999)
+            self.assertEqual(self.details(task)["status"], "assigned")
+            press("919333344444", "d")
+            press("919333344444", "d")
+        self.assertEqual([event["status"] for event in self.details(task)["history"]], ["assigned", "started"])
 
     def test_message_times(self):
         moment = self.at - timedelta(minutes=5)

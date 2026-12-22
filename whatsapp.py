@@ -12,9 +12,10 @@ from datetime import datetime, timedelta
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import answers
 import openwa_gateway as openwa
-from teamdesk import (DEMO, MANAGERS, WHATSAPP_PROVIDER, Problem, WORKSPACE, connection_id, document_filename, handle_chat, log_chat,
-                      now, parse, provider, provider_option, person, reply_whatsapp, save_document, sent_at, stamp,
+from teamdesk import (DEMO, MANAGERS, WHATSAPP_PROVIDER, Problem, WORKSPACE, answer_tap, connection_id, document_filename, handle_chat, log_chat,
+                      now, parse, provider, provider_option, person, reply_whatsapp, save_document, save_tap, sent_at, stamp,
                       tick, transaction, unrecognized)
 
 TOKEN = os.getenv("WHATSAPP_TOKEN", "")
@@ -85,11 +86,24 @@ def ingest(payload):
                     elif kind == "document" and staff["role"] == "owner":
                         media = message.get("document", {})
                         body = json.dumps({"caption": media.get("caption", "")[:120], "id": media.get("id", "")})
+                    elif kind == "interactive":
+                        ingest_tap(db, message, staff, at)
+                        continue
                     else:
                         continue
                     db.execute("INSERT OR IGNORE INTO inbound(id,staff,kind,body,at,connection_id) VALUES (?,?,?,?,?,?)", (
                         message["id"], staff["id"], kind, body[:1200], stamp(sent_at(at, message.get("timestamp"))), connection_id(),
                     ))
+
+
+def ingest_tap(db, message, staff, at):
+    """Queue a tapped button or list row, if the question it belongs to was sent to this person."""
+    tapped = message.get("interactive", {})
+    answer = (tapped.get("button_reply") or tapped.get("list_reply") or {}).get("id", "")
+    question = db.execute("SELECT id,staff,choices FROM outbox WHERE provider='meta' AND connection_id IS ? AND staff=? AND detail=? "
+                          "AND choices IS NOT NULL", (connection_id(), staff["id"], message.get("context", {}).get("id"))).fetchone()
+    if question and re.fullmatch(r"\d{1,2}", answer) and int(answer) < len(answers.labels(question["choices"])):
+        save_tap(db, message["id"], question, int(answer), sent_at(at, message.get("timestamp")), "meta")
 
 
 def request(url, token, body=None, content_type="application/json", max_bytes=1024 * 1024):
@@ -278,6 +292,8 @@ def process_incoming():
                         reply = str(error)
                 log_chat(db, row["staff"], "user", "PDF", at, "whatsapp")
                 reply_whatsapp(db, row["staff"], reply, at)
+            elif row["kind"] == "tap":
+                answer_tap(db, person(db, row["staff"]), json.loads(row["body"]), at, parse(row["at"]))
             elif row["kind"] == "note":
                 log_chat(db, row["staff"], "user", row["body"], at, "whatsapp")
             elif text:
@@ -296,6 +312,9 @@ def process_incoming():
 def delivery_payload(row, at):
     payload = {"messaging_product": "whatsapp", "to": row["phone"]}
     if row["last_message"] and at - parse(row["last_message"]) < timedelta(hours=24):
+        buttons = answers.interactive(row["choices"]) if row["choices"] else None
+        if buttons:
+            return payload | {"type": "interactive", "interactive": buttons}
         return payload | {"type": "text", "text": {"body": row["body"], "preview_url": False}}
     if row["kind"] not in {"reply", "document"} and provider_option('template', TEMPLATE):
         body = " ".join(row["body"].split())[:900]

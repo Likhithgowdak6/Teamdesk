@@ -343,6 +343,8 @@ legend { padding: 0 5px; font-size: .82rem; font-weight: 650; }
 .back { display: none; }
 .bubble > small { display: block; margin-bottom: 3px; font-size: .7rem; font-weight: 650; }
 .bubble.auto { background: #ffffff70; box-shadow: inset 0 0 0 1px var(--line); font-size: .83rem; }
+.answers { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.answers > span { padding: 3px 10px; border: 1px solid #6a45d44d; border-radius: 20px; color: var(--purple); font-size: .74rem; font-weight: 620; white-space: normal; }
 .bubble time.problem { color: #a7223c; font-weight: 650; }
 .day-mark { align-self: center; padding: 4px 12px; border-radius: 20px; background: #ffffffa6; color: var(--muted); font-size: .72rem; font-weight: 600; }
 .guide { margin-top: 16px; }

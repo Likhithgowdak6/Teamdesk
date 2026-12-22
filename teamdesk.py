@@ -1,6 +1,7 @@
 """Teamdesk workspace, attendance, task and chat rules."""
 import base64
 import csv
+import hashlib
 from calendar import monthrange
 import io
 import json
@@ -12,7 +13,9 @@ from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
+import answers
 import drafting
+from answers import option, tappable
 
 ZONE = timezone(timedelta(hours=5, minutes=30), "IST")
 DEMO = os.getenv("TEAMDESK_MODE", "demo") == "demo"
@@ -123,7 +126,7 @@ CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(status, next_try);
 ADDED_COLUMNS = (
     ("inbound", "provider", "TEXT NOT NULL DEFAULT 'meta'"), ("inbound", "connection_id", "TEXT"),
     ("outbox", "provider", "TEXT NOT NULL DEFAULT 'meta'"), ("outbox", "connection_id", "TEXT"),
-    ("outbox", "request_key", "TEXT"), ("outbox", "task", "INTEGER"),
+    ("outbox", "request_key", "TEXT"), ("outbox", "task", "INTEGER"), ("outbox", "choices", "TEXT"),
     ("task_history", "note", "TEXT"), ("task_history", "kind", "TEXT"),
     ("chats", "sender", "INTEGER REFERENCES staff(id)"), ("chats", "delivery", "INTEGER REFERENCES outbox(id)"),
     ("tasks", "description", "TEXT"), ("tasks", "project", "INTEGER REFERENCES projects(id)"),
@@ -362,14 +365,15 @@ def queue_whatsapp(db, staff, kind, body, at, task=None):
     scope = WORKSPACE.get()
     if scope and not scope["credentials"]:
         return None
-    return db.execute("INSERT INTO outbox(staff,kind,body,next_try,provider,connection_id,task) VALUES (?,?,?,?,?,?,?)", (
-        staff, kind, body, stamp(at), provider(), connection_id(), task,
+    return db.execute("INSERT INTO outbox(staff,kind,body,next_try,provider,connection_id,task,choices) VALUES (?,?,?,?,?,?,?,?)", (
+        staff, kind, str(body), stamp(at), provider(), connection_id(), task, answers.encode(body),
     )).lastrowid
 
 
 def reply_whatsapp(db, staff, body, at, document=None):
-    delivery = queue_whatsapp(db, staff, "document" if document else "reply", document or body[:4000], at)
-    log_chat(db, staff, "bot", body, at, "whatsapp", delivery=delivery)
+    text = body if len(body) <= 4000 else body[:4000]
+    delivery = queue_whatsapp(db, staff, "document" if document else "reply", document or text, at)
+    log_chat(db, staff, "bot", answers.shown(body) if delivery else str(body), at, "whatsapp", delivery=delivery)
 
 
 def alerts(db, staff):
@@ -379,7 +383,7 @@ def alerts(db, staff):
 
 def notify(db, staff, kind, body, at, task=None):
     delivery = None if DEMO or alerts(db, staff) == "off" else queue_whatsapp(db, staff, kind, body, at, task)
-    log_chat(db, staff, "bot", body, at, "notice", delivery=delivery)
+    log_chat(db, staff, "bot", answers.shown(body) if delivery else str(body), at, "notice", delivery=delivery)
 
 
 def once(db, key, at, ref=None):
@@ -424,10 +428,12 @@ def conversation(db, actor, staff):
     """Return a team member's latest messages, oldest first, and mark them read for this viewer."""
     member = conversation_member(db, actor, staff)
     messages = [dict(row) for row in db.execute("""
-        SELECT * FROM (SELECT c.id,c.side,c.body,c.at,c.channel,s.name AS sender,o.status
+        SELECT * FROM (SELECT c.id,c.side,c.body,c.at,c.channel,s.name AS sender,o.status,o.choices
         FROM chats c LEFT JOIN staff s ON s.id=c.sender LEFT JOIN outbox o ON o.id=c.delivery
         WHERE c.staff=? ORDER BY c.id DESC LIMIT 200) ORDER BY id
     """, (member["id"],))]
+    for message in messages:
+        message["answers"] = answers.labels(message.pop("choices"))
     if messages:
         db.execute("INSERT OR REPLACE INTO chat_reads(viewer,staff,last) VALUES (?,?,?)",
                    (actor["id"], member["id"], messages[-1]["id"]))
@@ -704,19 +710,66 @@ def when(value):
     return f"{parse(value):%d %b, %I:%M %p} IST"
 
 
-def assignment_text(db, task_id):
+def task_options(db, actor, task_id):
+    """What this person can do next with a task, by tapping."""
+    task = get_task(db, actor, task_id)
+    number = task["id"]
+    done, items = checklist_progress(db, number)
+    checklist = [option(f"Checklist ({done} of {items})", f"task {number} checklist")] if items else []
+    if task["review"] == "pending":
+        return review_options(db, task) + checklist if task["reviewer"] == actor["id"] else []
+    if task["status"] == "completed" or task["staff"] != actor["id"]:
+        return []
+    move = {"assigned": ("Start", "started"), "started": ("Pause", "paused"), "paused": ("Resume", "started")}[task["status"]]
+    return [option(move[0], f"task {number} {move[1]}"), *checklist, finish_option(task), option("Write an update", f"task {number} update")]
+
+
+def finish_option(task):
+    return option("Send for review" if task["reviewer"] else "Done", f"task {task['id']} done")
+
+
+def review_options(db, task):
+    seen = submission(db, task["id"])["id"]
+    return [option("Approve", f"approve task {task['id']}", seen=seen),
+            option("Request changes", f"request changes on task {task['id']}", seen=seen)]
+
+
+def with_task(db, actor, text, task_id):
+    return tappable(text, task_options(db, actor, task_id))
+
+
+def progress_message(db, task, ask, text):
+    """A question about how a task is going, which can be answered without typing."""
+    task = db.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+    number = f"task {task['id']}"
+    going = option("Start now", f"{number} started") if task["status"] == "assigned" else option(
+        "Still working on it", f"{number} update Still working on it")
+    return tappable(ask, [finish_option(task), going, option("I need help", f"{number} update I need help with this"),
+                          option("Write an update", f"{number} update")], text)
+
+
+def open_a_task(db, actor, text, tasks):
+    """List tasks to open. A single one offers what can be done with it straight away."""
+    if len(tasks) == 1:
+        return with_task(db, actor, text, tasks[0]["id"])
+    return tappable(text, [option(f"#{task['id']} {task['title']}", f"task {task['id']}") for task in tasks[:10]], short="Open a task")
+
+
+def assignment_text(db, task_id, intro=""):
     task = db.execute("SELECT t.*,p.name AS project_name FROM tasks t LEFT JOIN projects p ON p.id=t.project WHERE t.id=?",
                       (task_id,)).fetchone()
     items = db.execute("SELECT count(*) FROM task_checklist WHERE task=?", (task_id,)).fetchone()[0]
-    text = f"Task #{task_id}: {task['title']}."
+    text = f"{intro}Task #{task_id}: {task['title']}."
     if task["project_name"]:
         text += f" Project: {task['project_name']}."
     if task["due"]:
         text += f" Due {when(task['due'])}."
     text += f"\n{task['description'][:600]}\n" if task["description"] else " "
+    ask = text
     if items:
         text += f"Send “task {task_id} checklist” to see its {items} checklist item{'' if items == 1 else 's'}. "
-    return text + f"Reply “task {task_id} started” with your update."
+    return tappable(ask, task_options(db, person(db, task["staff"]), task_id), text + f"Reply “task {task_id} started” with your update.",
+                    f"Task #{task_id}: choose an answer")
 
 
 def make_task(db, actor, data, at, announce=True):
@@ -836,8 +889,9 @@ def submit_review(db, actor, task, at):
 def review_text(db, task, sender):
     done, items = checklist_progress(db, task["id"])
     progress = f" Checklist: {done} of {items} done." if items else ""
-    return (f"Task #{task['id']}: {task['title']} is ready for your review, from {sender}.{progress} Reply “Approve task {task['id']}”, "
-            f"or “Request changes on task {task['id']}:” followed by what to change.")
+    ask = f"Task #{task['id']}: {task['title']} is ready for your review, from {sender}.{progress}"
+    return tappable(ask, [*review_options(db, task), option("Details", f"task {task['id']}")],
+                    f"{ask} Reply “Approve task {task['id']}”, or “Request changes on task {task['id']}:” followed by what to change.")
 
 
 def submission(db, task_id):
@@ -845,8 +899,8 @@ def submission(db, task_id):
     return db.execute("SELECT id,at FROM task_history WHERE task=? AND kind='submitted' ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
 
 
-def decide_review(db, actor, task_id, decision, at, note=None, seen=None, sent=None):
-    """Approve a task or return it. `seen` and `sent` say which submission the reviewer was looking at."""
+def task_to_review(db, actor, task_id, seen=None, sent=None):
+    """Check that this person can decide on this task now. `seen` and `sent` say which submission they were looking at."""
     task = get_task(db, actor, task_id)
     number = f"Task #{task['id']}"
     if not task["reviewer"]:
@@ -858,6 +912,11 @@ def decide_review(db, actor, task_id, decision, at, note=None, seen=None, sent=N
     latest = submission(db, task["id"])
     if (seen is not None and seen != latest["id"]) or (sent is not None and sent < parse(latest["at"])):
         raise Problem(f"{number} was sent for review again after that. Check the latest version, then decide.", 409)
+    return task
+
+
+def decide_review(db, actor, task_id, decision, at, note=None, seen=None, sent=None):
+    task = task_to_review(db, actor, task_id, seen, sent)
     if decision == "approve":
         db.execute("UPDATE tasks SET status='completed',review='approved' WHERE id=?", (task["id"],))
         record(db, task["id"], actor, "completed", at, "approved")
@@ -868,8 +927,10 @@ def decide_review(db, actor, task_id, decision, at, note=None, seen=None, sent=N
         db.execute("UPDATE tasks SET review='changes' WHERE id=?", (task["id"],))
         record(db, task["id"], actor, task["status"], at, "changes", note)
         people = {task["staff"]}
-        message = (f"{actor['name']} asked for changes on task #{task['id']}: {task['title']}.\n{note}\n"
-                   f"Reply “task {task['id']} started” when you pick it up and “task {task['id']} done” to send it back.")
+        ask = f"{actor['name']} asked for changes on task #{task['id']}: {task['title']}.\n{note}"
+        message = tappable(ask, task_options(db, person(db, task["staff"]), task["id"]),
+                           f"{ask}\nReply “task {task['id']} started” when you pick it up and “task {task['id']} done” to send it back.",
+                           f"Task #{task['id']}: choose an answer")
     else:
         raise Problem("Choose approve or request changes.")
     for member in sorted(people):
@@ -899,7 +960,7 @@ def reassign_task(db, actor, task_id, staff, at, expected=None):
     db.execute("UPDATE tasks SET staff=?,status=? WHERE id=?", (member["id"], status, task["id"]))
     record(db, task["id"], actor, status, at, "reassigned", f"{previous['name']} → {member['name']}")
     cancel_reminders(db, task["id"])
-    notify(db, member["id"], "task", f"{actor['name']} gave you this task. " + assignment_text(db, task["id"]), at)
+    notify(db, member["id"], "task", assignment_text(db, task["id"], f"{actor['name']} gave you this task. "), at)
     others = {previous["id"], task["creator"]} - {actor["id"], member["id"]}
     for other in sorted(others):
         notify(db, other, "task_update", f"Task #{task['id']}: {task['title']} moved from {previous['name']} to {member['name']}."
@@ -960,7 +1021,8 @@ def edit_task(db, actor, data, at):
     summary = ". ".join(changes)
     record(db, task["id"], actor, task["status"], at, "edited", summary)
     if task["staff"] != actor["id"]:
-        notify(db, task["staff"], "task_update", f"{actor['name']} updated task #{task['id']}: {values.get('title', task['title'])}. {summary}.", at)
+        notify(db, task["staff"], "task_update", with_task(db, person(db, task["staff"]), f"{actor['name']} updated task #{task['id']}: "
+                                                           f"{values.get('title', task['title'])}. {summary}.", task["id"]), at)
     if values.get("reviewer") not in (None, actor["id"]) and task["review"] == "pending":
         notify(db, values["reviewer"], "task_review", review_text(db, task, person(db, task["staff"])["name"]), at, task["id"])
 
@@ -1216,6 +1278,18 @@ def make_reminder(db, actor, data, at):
     return cursor.lastrowid
 
 
+def reminder_text(reminder):
+    number = f"reminder {reminder['id']}"
+    return tappable(f"Reminder #{reminder['id']}: {reminder['title']}", [
+        option("Done", f"{number} done"), option("In 1 hour", f"{number} in 1 hour"), option("Tomorrow", f"{number} tomorrow")])
+
+
+def postpone_reminder(db, actor, reminder, due):
+    if not db.execute("UPDATE reminders SET due=?,notified=0 WHERE id=? AND staff=? AND done=0",
+                      (stamp(due), reminder, actor["id"])).rowcount:
+        raise Problem("Reminder not found.", 404)
+
+
 def finish_reminder(db, actor, reminder):
     if type(reminder) is not int or not 0 < reminder < 2 ** 63:
         raise Problem("Choose a valid reminder.")
@@ -1457,7 +1531,7 @@ def daily_summary(db, at):
     lines = [f"Daily team summary · {at:%d %b}", f"{completed} tasks completed today · {updates} progress updates",
              f"{len(opened)} open · {due} overdue · {attended} checked in"]
     lines.extend(f"#{task['id']} {task['title']} · {task['status']}" for task in opened[:8])
-    return "\n".join(lines)
+    return tappable("\n".join(lines), [option("Team tasks", "team tasks"), option("Team agenda", "team agenda")], short="See more")
 
 
 def agenda(db, actor, at, team=False, automatic=False):
@@ -1490,7 +1564,8 @@ def agenda(db, actor, at, team=False, automatic=False):
                      + (f" Send “{'Team' if team else 'My'} tasks” to see them." if mine else ""))
     elif not team and actor["role"] in MANAGERS:
         lines.append("Send “Team agenda” for everyone’s tasks.")
-    return "\n".join(lines)
+    listed = {task["id"]: task for _, tasks, _ in sections for task in tasks[:8]}
+    return open_a_task(db, actor, "\n".join(lines), list(listed.values()))
 
 
 NO_DRAFT = "You have no task or ledger draft to confirm or cancel."
@@ -1510,6 +1585,55 @@ def command_help(actor):
 
 def save_draft(db, actor, draft):
     db.execute("INSERT OR REPLACE INTO drafts VALUES (?,?)", (actor["id"], json.dumps(draft)))
+
+
+def draft_id(draft):
+    """Identifies exactly this draft, so an answer to an older one can't settle it."""
+    return hashlib.sha256(json.dumps(draft).encode()).hexdigest()[:16]
+
+
+def draft_question(draft, ask, choices, ending):
+    """Ask about a draft. `ending` says how to answer by typing."""
+    current = draft_id(draft)
+    return tappable(ask, [option(label, command, draft=current) for label, command in choices], f"{ask}{ending}")
+
+
+def ask_note(db, actor, what, task_id, at, seen=None, sent=None):
+    """Ask for the words an answer needs, and take them from this person's next message."""
+    if what == "changes":
+        task = task_to_review(db, actor, task_id, seen, sent)
+        seen, question = submission(db, task["id"])["id"], "What should change on"
+    else:
+        task, question = get_task(db, actor, task_id), "What’s your update on"
+        if task["status"] == "completed":
+            raise Problem("This task is already complete.")
+    save_draft(db, actor, {"type": "note", "what": what, "task": task["id"], "seen": seen, "at": stamp(at)})
+    return f"{question} task #{task['id']}? Send it as your next message, or “cancel”."
+
+
+def note_wanted(db, actor, message, at):
+    """The question this message answers, unless it was asked too long ago. Sending a command instead drops the question."""
+    row = db.execute("SELECT data FROM drafts WHERE staff=?", (actor["id"],)).fetchone()
+    note = json.loads(row["data"]) if row else {}
+    if note.get("type") != "note" or at - parse(note["at"]) > timedelta(hours=1):
+        return None
+    key = re.sub(r"\s+", " ", message.strip()).rstrip(".!?").casefold()
+    about_task = r"(?:approved? |re-?assign |(?:request |ask for )?changes? (?:on|to|for|in) )?task\s*#?\d|reminder #?\d"
+    if key in CONFIRM | CANCEL:
+        return None
+    if key in SHORT_COMMANDS or key in ATTENDANCE or re.match(about_task, key):
+        db.execute("DELETE FROM drafts WHERE staff=?", (actor["id"],))
+        return None
+    return note
+
+
+def save_note(db, actor, note, message, at):
+    db.execute("DELETE FROM drafts WHERE staff=?", (actor["id"],))
+    if note["what"] == "changes":
+        decide_review(db, actor, note["task"], "changes", at, message.strip(), seen=note["seen"])
+        return f"Changes requested on task #{note['task']}."
+    task_note(db, actor, note["task"], message.strip(), at)
+    return with_task(db, actor, f"Progress saved on task #{note['task']}.", note["task"])
 
 
 def trailing_details(text, at, projects):
@@ -1634,9 +1758,13 @@ def draft_text(db, draft):
     if draft["ask"]:
         question = draft["ask"][0]
         options = [f"{number}. {label}" for number, (_, label) in enumerate(question.get("options", []), 1)]
-        ending = ["Reply with a number, or “cancel”."] if options else []
         about = [f"New task: {draft['title']}"] if draft["title"] else []
-        return "\n".join([*about, question["text"], *options, *ending])
+        ask = "\n".join([*about, question["text"]])
+        if options:
+            choices = [(label, str(number)) for number, (_, label) in enumerate(question["options"], 1)]
+            return draft_question(draft, ask, [*choices, ("Cancel", "cancel")], "\n".join(["", *options, "Reply with a number, or “cancel”."]))
+        choices = [("No deadline", "no deadline"), ("Cancel", "cancel")] if question["field"] == "due" and not draft["repeat"] else []
+        return draft_question(draft, ask, choices, "")
     lines = [f"Task draft for {person(db, draft['staff'])['name']}", draft["title"]]
     if draft["due"]:
         lines.append(f"Due {when(draft['due'])}")
@@ -1646,7 +1774,8 @@ def draft_text(db, draft):
         lines.append(f"Priority {draft['priority']}")
     if draft["project"]:
         lines.append(f"Project: {project_label(get_project(db, draft['project']))}")
-    return "\n".join([*lines, "Reply “confirm” to assign or “cancel” to discard."])
+    return draft_question(draft, "\n".join(lines), [("Assign", "confirm"), ("Cancel", "cancel")],
+                          "\nReply “confirm” to assign or “cancel” to discard.")
 
 
 def answer_draft(db, actor, message, at):
@@ -1706,8 +1835,10 @@ def settle_draft(db, actor, confirmed, at):
         return NO_DRAFT
     draft = json.loads(row["data"])
     kind = draft.get("type", "task")
+    if kind == "note" and confirmed:
+        return f"Send your message about task #{draft['task']}, or “cancel”."
     if not confirmed:
-        reply = {"ledger": "Ledger draft cancelled.", "reassign": "Nothing changed."}.get(kind, "Task draft cancelled.")
+        reply = {"ledger": "Ledger draft cancelled.", "reassign": "Nothing changed.", "note": "Nothing was sent."}.get(kind, "Task draft cancelled.")
     elif kind == "ledger":
         reply = f"Ledger entry #{save_ledger_entry(db, actor, draft, at)} recorded."
     elif kind == "reassign":
@@ -1732,23 +1863,125 @@ def reassign_draft(db, actor, task_id, name):
         raise Problem("This task is already complete.")
     if member["id"] == previous["id"]:
         raise Problem(f"Task #{task_id} is already assigned to {member['name']}.")
-    save_draft(db, actor, {"type": "reassign", "task": task_id, "staff": member["id"], "from": previous["id"]})
-    return (f"Move task #{task_id} from {previous['name']} to {member['name']}?\n{task['title']}\n"
-            "Reply “confirm” to reassign or “cancel” to leave it.")
+    draft = {"type": "reassign", "task": task_id, "staff": member["id"], "from": previous["id"]}
+    save_draft(db, actor, draft)
+    return draft_question(draft, f"Move task #{task_id} from {previous['name']} to {member['name']}?\n{task['title']}",
+                          [("Reassign", "confirm"), ("Leave it", "cancel")], "\nReply “confirm” to reassign or “cancel” to leave it.")
 
 
-def chat_command(db, actor, message, at, sent=None):
+ATTENDANCE = {
+    "in": "check in", "out": "check out",
+    "check in": "check in", "check-in": "check in", "clock in": "check in", "punch in": "check in",
+    "check out": "check out", "check-out": "check out", "clock out": "check out", "punch out": "check out",
+    "break": "start break", "start break": "start break", "lunch break": "start break",
+    "end break": "end break", "back from break": "end break", "resume work": "end break",
+}
+SHORT_COMMANDS = CONFIRM | CANCEL | {
+    "my tasks", "tasks", "team tasks", "my agenda", "agenda", "team agenda", "my reminders", "reminders", "daily summary",
+    "my attendance", "help", "menu", "done", "complete", "completed", "stop updates", "start updates", "stop"}
+
+
+def shift_options(db, actor, at):
+    """Attendance answers for right now. They only work on the day they're sent."""
+    row, settings, today = current_attendance(db, actor["id"], at), get_settings(db), at.date().isoformat()
+    if row is None:
+        ended = settings["auto_checkout"] and at.time() >= time.fromisoformat(settings["end"])
+        return [] if ended or off_day(at.date(), settings) else [option("Check in", "check in", day=today)]
+    if row["clock_out"]:
+        return []
+    resting = db.execute("SELECT 1 FROM breaks WHERE attendance=? AND end IS NULL", (row["id"],)).fetchone()
+    pause = option("Back from break", "end break", day=today) if resting else option("Start break", "start break", day=today)
+    return [pause, option("Check out", "check out", day=today)]
+
+
+def attendance_reply(db, actor, action, at):
+    text = attendance_action(db, actor, action, at)
+    options = shift_options(db, actor, at)
+    if options and action != "start break":
+        options.insert(0, option("My tasks", "my tasks"))
+    return tappable("Break started." if action == "start break" else text, options, text)
+
+
+def menu(db, actor, at):
+    options = [*shift_options(db, actor, at), option("My tasks", "my tasks"), option("My agenda", "my agenda")]
+    ask = "What would you like to do?"
+    if actor["role"] in MANAGERS:
+        options += [option("Team tasks", "team tasks"), option("Team agenda", "team agenda")]
+        ask += " To give someone a task, type for example “Assign Rahul to review designs by tomorrow at 3 pm”."
+    return tappable(ask, options, command_help(actor))
+
+
+def task_card(db, actor, task_id, at):
+    task = task_details(db, actor, task_id, at)
+    lines = [f"Task #{task['id']}: {task['title']}", f"{task['assignee']} · {review_label(task) or task['status']}"]
+    if task["due"]:
+        lines.append(f"Due {when(task['due'])}")
+    if task["project_name"]:
+        lines.append(f"Project: {task['project_name']}")
+    if task["description"]:
+        lines.append(task["description"][:600])
+    if task["items"]:
+        lines.append(f"Checklist: {task['items_done']} of {task['items']} done")
+    return with_task(db, actor, "\n".join(lines), task["id"])
+
+
+def checklist_reply(db, actor, task):
+    number, items = task["id"], checklist_items(db, task["id"])
+    if not items:
+        return f"Task #{number} has no checklist."
+    lines = [f"Task #{number} checklist · {sum(item['done'] for item in items)} of {len(items)} done",
+             *(f"{'✓' if item['done'] else '○'} {place}. {item['title']}" for place, item in enumerate(items, 1))]
+    rest = [choice for choice in task_options(db, actor, number) if choice["command"] != f"task {number} checklist"]
+    if task["staff"] != actor["id"] or task["status"] == "completed":
+        return tappable("\n".join(lines), rest)
+    left = [option(f"{place}. {item['title']}", f"task {number} check {place}", task=number, item=item["id"])
+            for place, item in enumerate(items, 1) if not item["done"]]
+    if left:
+        rest = left[:10] + [choice for choice in rest if choice["command"] == f"task {number} done"]
+    return tappable("\n".join(lines), rest, "\n".join([*lines, f"Send “Task {number} check 1” to tick an item."]),
+                    f"Tap what’s done on task #{number}" if left else "Choose an answer")
+
+
+def answer_tap(db, actor, tap, at, sent):
+    """Run the answer someone tapped, as if they had typed its command."""
+    question = db.execute("SELECT choices FROM outbox WHERE id=? AND staff=?", (tap["question"], actor["id"])).fetchone()
+    answer = json.loads(question["choices"])["options"][tap["answer"]]
+    return handle_chat(db, actor, answer["label"], at, "whatsapp", sent=sent, tapped=answer)
+
+
+def save_tap(db, key, question, answer, at, source):
+    db.execute("INSERT OR IGNORE INTO inbound(id,staff,kind,body,at,provider,connection_id) VALUES (?,?,'tap',?,?,?,?)", (
+        key, question["staff"], json.dumps({"question": question["id"], "answer": answer}), stamp(at), source, connection_id()))
+
+
+def tapped_command(db, actor, answer, at, sent):
+    """Check that what an answer was about hasn't changed since it was sent, then run it."""
+    row = db.execute("SELECT data FROM drafts WHERE staff=?", (actor["id"],)).fetchone()
+    draft = json.loads(row["data"]) if row else None
+    if "draft" in answer and (draft is None or draft_id(draft) != answer["draft"]):
+        raise Problem("That draft isn’t waiting any more.")
+    if answer.get("day", at.date().isoformat()) != at.date().isoformat():
+        raise Problem("That was for an earlier day. Send “menu” to see today’s options.")
+    if draft and draft.get("type") == "note":  # They chose something else instead of writing it.
+        db.execute("DELETE FROM drafts WHERE staff=?", (actor["id"],))
+    if "item" in answer:
+        check_item(db, actor, answer["task"], answer["item"], True, at)
+        return checklist_reply(db, actor, get_task(db, actor, answer["task"]))
+    if answer["command"] == "check out" and not answer.get("sure"):
+        end = time.fromisoformat(get_settings(db)["end"])
+        if at.time() < end and shift_options(db, actor, at):  # A mistaken check-out can't be undone.
+            return tappable(f"Check out now? Your shift ends at {end:%I:%M %p}.", [
+                option("Yes, check out", "check out", day=answer["day"], sure=True), option("Keep working", "keep working")])
+    return chat_command(db, actor, answer["command"], at, sent, answer.get("seen"))
+
+
+def chat_command(db, actor, message, at, sent=None, seen=None):
     normalized = re.sub(r"\s+", " ", message.strip()).rstrip(".!?")
     key = normalized.casefold()
-    aliases = {
-        "in": "check in", "out": "check out",
-        "check in": "check in", "check-in": "check in", "clock in": "check in", "punch in": "check in",
-        "check out": "check out", "check-out": "check out", "clock out": "check out", "punch out": "check out",
-        "break": "start break", "start break": "start break", "lunch break": "start break",
-        "end break": "end break", "back from break": "end break", "resume work": "end break",
-    }
-    if key in aliases:
-        return attendance_action(db, actor, aliases[key], at)
+    if key in ATTENDANCE:
+        return attendance_reply(db, actor, ATTENDANCE[key], at)
+    if key == "keep working":
+        return "OK, your shift is still running."
     if key in {"daily summary", "team summary", "today's summary"}:
         manager(actor)
         return daily_summary(db, at)
@@ -1763,14 +1996,14 @@ def chat_command(db, actor, message, at, sent=None):
     match = re.fullmatch(r"approved? task\s*#?(\d{1,10})|task\s*#?(\d{1,10}) approved?", key)
     if match:
         number = int(match[1] or match[2])
-        decide_review(db, actor, number, "approve", at, sent=sent)
+        decide_review(db, actor, number, "approve", at, seen=seen, sent=sent)
         return f"Task #{number} approved and completed."
     match = (re.fullmatch(r"(?:request |ask for )?changes? (?:on|to|for|in) task\s*#?(\d{1,10})\s*[:,-]?\s*(.*)", normalized, re.I)
              or re.fullmatch(r"task\s*#?(\d{1,10}) (?:request |needs )?changes\s*[:,-]?\s*(.*)", normalized, re.I))
     if match:
         number = int(match[1])
         if not match[2]:
-            raise Problem(f"Say what to change, for example “Request changes on task {number}: Attach the revised file”.")
+            return ask_note(db, actor, "changes", number, at, seen, sent)
         decide_review(db, actor, number, "changes", at, match[2], sent=sent)
         return f"Changes requested on task #{number}."
     match = re.fullmatch(r"(?:re-?assign|assign|move|transfer|give|hand over) task\s*#?(\d{1,10}) to (.+)", normalized, re.I)
@@ -1784,12 +2017,10 @@ def chat_command(db, actor, message, at, sent=None):
             if not 0 < int(match[3]) <= len(items):
                 raise Problem(f"Task #{task['id']} has {len(items)} checklist items. Send “Task {task['id']} checklist” to see them.")
             check_item(db, actor, task["id"], items[int(match[3]) - 1]["id"], not match[2].startswith("un"), at)
-            items = checklist_items(db, task["id"])
-        if not items:
-            return f"Task #{task['id']} has no checklist."
-        lines = [f"{'✓' if item['done'] else '○'} {number}. {item['title']}" for number, item in enumerate(items, 1)]
-        tip = f"Send “Task {task['id']} check 1” to tick an item." if task["staff"] == actor["id"] and task["status"] != "completed" else ""
-        return "\n".join([f"Task #{task['id']} checklist · {sum(item['done'] for item in items)} of {len(items)} done", *lines, *filter(None, [tip])])
+        return checklist_reply(db, actor, task)
+    match = re.fullmatch(r"task\s*#?(\d{1,10})(?: details?)?", key)
+    if match:
+        return task_card(db, actor, int(match[1]), at)
     match = re.fullmatch(r"(?:record )?(paid|received) (?:₹\s*|rs\.?\s*|inr\s*)?([0-9][0-9,]{0,12})(?:\.([0-9]{1,2}))?\s+(.+)", normalized, re.I)
     if match:
         manager(actor, owner_only=True)
@@ -1799,8 +2030,9 @@ def chat_command(db, actor, message, at, sent=None):
             raise Problem("Enter an amount greater than zero.")
         description = required(description, "Ledger description")
         entry = {"type": "ledger", "direction": direction.lower(), "paise": paise, "description": description}
-        db.execute("INSERT OR REPLACE INTO drafts VALUES (?,?)", (actor["id"], json.dumps(entry)))
-        return f"Ledger draft: {direction.capitalize()} {money(paise)} · {description}\nReply 'confirm' to record or 'cancel' to discard."
+        save_draft(db, actor, entry)
+        return draft_question(entry, f"Ledger draft: {direction.capitalize()} {money(paise)} · {description}",
+                              [("Record", "confirm"), ("Cancel", "cancel")], "\nReply 'confirm' to record or 'cancel' to discard.")
     match = re.fullmatch(r"(?:my )?ledger(?: (.+))?", normalized, re.I)
     if match:
         return ledger_summary(db, actor, match[1] or "this month", at)
@@ -1831,17 +2063,21 @@ def chat_command(db, actor, message, at, sent=None):
     match = re.fullmatch(r"task\s*#?(\d{1,10}) (update|note)\s*:?\s+(.+)", normalized, re.I)
     if match:
         task_note(db, actor, int(match[1]), match[3], at)
-        return f"Progress saved on task #{match[1]}."
+        return with_task(db, actor, f"Progress saved on task #{match[1]}.", int(match[1]))
+    match = re.fullmatch(r"task\s*#?(\d{1,10}) (?:update|note)", key)
+    if match:
+        return ask_note(db, actor, "update", int(match[1]), at)
     match = re.fullmatch(r"task\s*#?(\d{1,10}) time", key)
     if match:
         return f"Task #{match[1]} active time: {duration(task_minutes(task_history(db, actor, int(match[1])), at))}."
     if key in {"complete", "done", "completed"}:
-        open_tasks = db.execute("SELECT id FROM tasks WHERE staff=? AND status!='completed' AND review IS NOT 'pending' ORDER BY id",
+        open_tasks = db.execute("SELECT id,title FROM tasks WHERE staff=? AND status!='completed' AND review IS NOT 'pending' ORDER BY id",
                                 (actor["id"],)).fetchall()
         if len(open_tasks) == 1:
             return finish_task(db, actor, open_tasks[0]["id"], at, "Task #{} completed.")
         if open_tasks:
-            return "Which task did you finish? Send 'Task #ID done'. Use 'My tasks' to see your task IDs."
+            return tappable("Which task did you finish?", [option(f"#{task['id']} {task['title']}", f"task {task['id']} done") for task in open_tasks],
+                            "Which task did you finish? Send 'Task #ID done'. Use 'My tasks' to see your task IDs.")
         return "You have no open tasks."
     match = re.fullmatch(r"task\s*#?(\d{1,10}) (start|started|resume|resumed|pause|paused|done|complete|completed)", key)
     if match:
@@ -1850,7 +2086,7 @@ def chat_command(db, actor, message, at, sent=None):
         if status == "completed":
             return finish_task(db, actor, int(task_id), at, "Task #{} marked completed.")
         change_task(db, actor, int(task_id), status, at)
-        return f"Task #{task_id} marked {status}."
+        return with_task(db, actor, f"Task #{task_id} marked {status}.", int(task_id))
     if key.startswith("remind me to "):
         details = normalized[len("remind me to "):]
         times = r"\s+(?=(?:in |at |on |today\b|tomorrow\b|(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\d{4}-))"
@@ -1866,6 +2102,11 @@ def chat_command(db, actor, message, at, sent=None):
     if match:
         finish_reminder(db, actor, int(match[1]))
         return f"Reminder #{match[1]} marked done."
+    match = re.fullmatch(r"reminder #?(\d{1,10}) (in 1 hour|tomorrow)", key)
+    if match:
+        due = at + (timedelta(hours=1) if match[2] == "in 1 hour" else timedelta(days=1))
+        postpone_reminder(db, actor, int(match[1]), due)
+        return f"I’ll remind you again on {due:%d %b at %I:%M %p} IST."
     if key in {"my reminders", "reminders"}:
         manager(actor)
         rows = db.execute("SELECT * FROM reminders WHERE staff=? AND done=0 ORDER BY due LIMIT 12", (actor["id"],))
@@ -1884,7 +2125,7 @@ def chat_command(db, actor, message, at, sent=None):
             return "No tasks to show."
         counts = " · ".join(f"{sum(task['status'] == status for task in tasks)} {status}" for status in sorted(STATUSES))
         lines = [f"#{task['id']} {task['title']} · {task['assignee']} · {review_label(task) or task['status']}" for task in tasks[:12]]
-        return "\n".join([counts, *lines])
+        return open_a_task(db, actor, "\n".join([counts, *lines]), [task for task in tasks if task["status"] != "completed"])
     if "attendance" in key:
         periods = r"today|yesterday|daily|weekly|monthly|this week|last week|this month|last month|\d{4}-\d{2}-\d{2} to \d{4}-\d{2}-\d{2}"
         match = re.fullmatch(rf"(?:show )?(.+?)(?:['’]s)? attendance(?: report)?(?: (?:for )?({periods}))?", normalized, re.I)
@@ -1907,7 +2148,7 @@ def chat_command(db, actor, message, at, sent=None):
             target = None if actor["role"] in MANAGERS else actor["id"]
         start, end = report_period(period, at)
         return attendance_summary(db, actor, start, end, at, target)
-    return answer_draft(db, actor, normalized, at) or loose_draft(db, actor, normalized, at) or command_help(actor)
+    return answer_draft(db, actor, normalized, at) or loose_draft(db, actor, normalized, at) or menu(db, actor, at)
 
 
 def finish_task(db, actor, task_id, at, done):
@@ -1932,12 +2173,20 @@ def unrecognized(db, actor, message, at):
         db.execute("RELEASE trial")
 
 
-def handle_chat(db, actor, message, at, channel="demo", parsed_command=None, parsed_task=None, sent=None, voice=False):
+def handle_chat(db, actor, message, at, channel="demo", parsed_command=None, parsed_task=None, sent=None, voice=False, tapped=None):
     message = required(message, "Message", 1200)
     log_chat(db, actor["id"], "user", message, at, channel)
     db.execute("SAVEPOINT chat_action")
     try:
-        reply = parsed_draft(db, actor, parsed_task, at) if parsed_task else chat_command(db, actor, parsed_command or message, at, sent)
+        note = None if tapped or parsed_command else note_wanted(db, actor, message, at)
+        if tapped:
+            reply = tapped_command(db, actor, tapped, at, sent)
+        elif note:
+            reply = save_note(db, actor, note, message, at)
+        elif parsed_task:
+            reply = parsed_draft(db, actor, parsed_task, at)
+        else:
+            reply = chat_command(db, actor, parsed_command or message, at, sent)
     except Problem as error:
         db.execute("ROLLBACK TO chat_action")
         reply = str(error)
@@ -1947,12 +2196,13 @@ def handle_chat(db, actor, message, at, channel="demo", parsed_command=None, par
         log_chat(db, actor["id"], "bot", reply, at, channel)
         return reply
     # Someone answering a colleague's message ("ok, coming") should not get the command list back.
-    if (reply in {command_help(actor), NO_DRAFT} and message.casefold().rstrip(".!?") != "help"
+    if (reply in {command_help(actor), NO_DRAFT} and message.casefold().rstrip(".!?") not in {"help", "menu"}
             and in_conversation(db, actor["id"], at)):
         return None
     document = re.match(r"Document #([0-9]+) ready:", reply)
     if voice and not document:
-        reply = f"Heard: “{message[:300]}”\n{reply}"
+        heard = f"Heard: “{message[:300]}”\n"
+        reply = tappable(heard + answers.shown(reply), getattr(reply, "options", ()), heard + reply)
     reply_whatsapp(db, actor["id"], reply, at, document[1] if document else None)
     return reply
 
@@ -1969,7 +2219,7 @@ def tick(db, at):
                 notify(db, row["staff"], "attendance", f"Your shift was automatically closed at {close_at:%I:%M %p} IST.", at)
     rows = db.execute("SELECT * FROM reminders WHERE done=0 AND notified=0 AND due<=?", (stamp(at),)).fetchall()
     for row in rows:
-        notify(db, row["staff"], "reminder", f"Reminder #{row['id']}: {row['title']}", at)
+        notify(db, row["staff"], "reminder", reminder_text(row), at)
         db.execute("UPDATE reminders SET notified=1 WHERE id=?", (row["id"],))
     tasks = db.execute("""
         SELECT t.id,t.staff,t.title,t.due FROM tasks t LEFT JOIN task_followups f ON t.id=f.task
@@ -1977,8 +2227,8 @@ def tick(db, at):
     """, (stamp(at),)).fetchall()
     for task in tasks:
         if once(db, f"due:{task['id']}:{task['due']}", at):
-            notify(db, task["staff"], "task_due",
-                   f"Task #{task['id']} is due: {task['title']}. Reply with your latest status.", at, task["id"])
+            ask = f"Task #{task['id']} is due: {task['title']}."
+            notify(db, task["staff"], "task_due", progress_message(db, task, ask, f"{ask} Reply with your latest status."), at, task["id"])
         db.execute("INSERT INTO task_followups(task) VALUES (?)", (task["id"],))
         db.execute("INSERT OR REPLACE INTO daily_task_prompts VALUES (?,?)", (task["id"], at.date().isoformat()))
     morning_agendas(db, at, settings)
@@ -2014,8 +2264,9 @@ def remind_before_deadlines(db, at, settings):
     """, (stamp(at), stamp(at + lead))).fetchall():
         # Someone given the task, or its new deadline, inside this window has only just been told.
         if parse(task["told"]) <= parse(task["due"]) - lead and once(db, f"before:{task['id']}:{task['due']}:{task['staff']}", at):
-            notify(db, task["staff"], "task_soon", f"Task #{task['id']}: {task['title']} is due {when(task['due'])}. "
-                   f"Reply “task {task['id']} done” when it’s finished.", at, task["id"])
+            ask = f"Task #{task['id']}: {task['title']} is due {when(task['due'])}."
+            notify(db, task["staff"], "task_soon", progress_message(
+                db, task, ask, f"{ask} Reply “task {task['id']} done” when it’s finished."), at, task["id"])
 
 
 def escalate_overdue(db, at, settings):
@@ -2035,7 +2286,8 @@ def escalate_overdue(db, at, settings):
     for contact, tasks in overdue.items():
         lines = [f"#{task['id']} {task['title']} · {task['assignee']} · was due {parse(task['due']):%d %b, %I:%M %p}" for task in tasks[:10]]
         more = [f"and {len(tasks) - 10} more"] if len(tasks) > 10 else []
-        notify(db, contact, "task_overdue", "\n".join([f"{len(tasks)} overdue task{'' if len(tasks) == 1 else 's'} to follow up", *lines, *more]), at)
+        text = "\n".join([f"{len(tasks)} overdue task{'' if len(tasks) == 1 else 's'} to follow up", *lines, *more])
+        notify(db, contact, "task_overdue", open_a_task(db, person(db, contact), text, tasks), at)
 
 
 def close_of_day(db, at, settings):
@@ -2052,8 +2304,9 @@ def close_of_day(db, at, settings):
             )
         """, (today, today, today + "%")).fetchall()
         for task in rows:
-            notify(db, task["staff"], "task_followup",
-                   f"How is task #{task['id']} going? Reply 'Task {task['id']} update' followed by your progress on {task['title']}.", at, task["id"])
+            notify(db, task["staff"], "task_followup", progress_message(
+                db, task, f"How is task #{task['id']} going? {task['title']}",
+                f"How is task #{task['id']} going? Reply 'Task {task['id']} update' followed by your progress on {task['title']}."), at, task["id"])
             db.execute("INSERT OR REPLACE INTO daily_task_prompts VALUES (?,?)", (task["id"], today))
     if settings["daily_summary"]:
         created = db.execute("INSERT OR IGNORE INTO daily_summaries VALUES (?)", (today,))

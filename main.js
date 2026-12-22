@@ -480,7 +480,9 @@ function threadMessages() {
     const label = sent ? `<small>${entry.sender ? esc(entry.sender) : "Automatic message"}</small>` : "";
     const status = sent && (deliveryLabels[entry.status] || (entry.channel === "notice" && !state.data.demo ? "Not sent to WhatsApp" : ""));
     const problem = status && !["Sent", "Sending…"].includes(status);
-    return `${divider}<article class="bubble ${sent ? entry.sender ? "user" : "user auto" : ""}">${label}${esc(entry.body)}<time
+    const answers = entry.answers.length ? `<span class="answers" role="group" aria-label="Answers they can tap">${
+      entry.answers.map(answer => `<span>${esc(answer)}</span>`).join("")}</span>` : "";
+    return `${divider}<article class="bubble ${sent ? entry.sender ? "user" : "user auto" : ""}">${label}${esc(entry.body)}${answers}<time
       class="${problem ? "problem" : ""}" datetime="${esc(entry.at)}">${time(entry.at)}${status ? ` · ${status}` : ""}</time></article>`;
   }).join("") || `<p class="thread-empty">No messages yet. Send the first one below.</p>`;
 }
@@ -488,17 +490,19 @@ function threadMessages() {
 function liveGuide() {
   const groups = [
     ["Attendance", ["In", "Out", "Break", "End break"]],
-    ["Tasks", ["My agenda", "My tasks", "Task 12 start", "Task 12 pause", "Task 12 done", "Done", "Task 12 checklist", "Task 12 check 1"]],
-    ["Reminders", ["Remind me to call the client at 10 tomorrow", "Reminder 3 done"]],
+    ["Tasks", ["My agenda", "My tasks", "Task 12 start", "Task 12 pause", "Task 12 done", "Done", "Task 12", "Task 12 checklist", "Task 12 check 1", "Task 12 update"]],
+    ["Reminders", ["Remind me to call the client at 10 tomorrow", "Reminder 3 done", "Reminder 3 in 1 hour"]],
     ["Managers", ["Ask Rahul to send the stock report by 5 tomorrow", "Reassign task 12 to Rahul", "Approve task 12",
       "Request changes on task 12: Attach the revised file", "Team agenda", "Team tasks", "Task report this week", "Daily summary", "Team attendance this month"]],
-    ["Your choice", ["Stop updates", "Start updates"]],
+    ["Anyone", ["Menu", "Stop updates", "Start updates"]],
   ];
   const list = groups.map(([title, commands]) => `<div><b>${title}</b><p class="command-chips">${commands.map(command =>
     `<code>${esc(command)}</code>`).join(" ")}</p></div>`).join("");
   return `<div class="panel-body form-grid"><p class="help">Each person sends these as normal WhatsApp messages to the company's linked
     number, from the phone number saved for them in the Team directory. Teamdesk replies in the same chat. Messages sent from the linked
-    phone itself, or from numbers not in the Team directory, are ignored.</p>${list}</div>`;
+    phone itself, or from numbers not in the Team directory, are ignored.</p>
+    <p class="help">Most messages come with answers to tap, such as Start or Done, so nobody has to type these. Anyone can send “menu” to
+    see what they can do.</p>${list}</div>`;
 }
 
 function reportsPage() {

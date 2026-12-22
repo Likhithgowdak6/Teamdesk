@@ -5,10 +5,13 @@ import hmac
 import json
 import os
 import re
+import time
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from teamdesk import Problem, connection_id, document_filename, now, provider_option, sent_at, stamp, transaction
+import answers
+from teamdesk import Problem, connection_id, document_filename, now, provider_option, save_tap, sent_at, stamp, transaction
 
 URL = os.getenv("OPENWA_URL", "http://127.0.0.1:2785").strip().rstrip("/")
 API_KEY = os.getenv("OPENWA_API_KEY", "").strip()
@@ -16,6 +19,7 @@ SESSION = os.getenv("OPENWA_SESSION_ID", "").strip()
 WEBHOOK_SECRET = os.getenv("OPENWA_WEBHOOK_SECRET", "")
 MAX_WEBHOOK_BYTES = 1536 * 1024
 PHONE_JID = re.compile(r"([1-9][0-9]{7,14})(?:\.0)*(?::[0-9]+)?@(?:c\.us|s\.whatsapp\.net|hosted)")
+MESSAGE_KEY = re.compile(r"_([0-9A-Za-z]{12,64})(?:_|$)")
 LID_JID = re.compile(r"[0-9]+(?:\.0)*(?::[0-9]+)?@(?:lid|hosted\.lid)")
 
 
@@ -40,7 +44,7 @@ class NoRedirect(HTTPRedirectHandler):
 OPENER = build_opener(ProxyHandler({}), NoRedirect())
 
 
-def call(path, payload=None, *, idempotency_key=None, timeout=15):
+def call(path, payload=None, *, idempotency_key=None, timeout=15, method=None, kind=dict):
     base = URL.removesuffix("/api")
     headers = {"X-API-Key": provider_option('api_key', API_KEY), "Accept": "application/json"}
     body = None
@@ -50,14 +54,14 @@ def call(path, payload=None, *, idempotency_key=None, timeout=15):
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
     endpoint = f"{base}/api/sessions/{quote(provider_option('session', SESSION), safe='')}"
-    request = Request(f"{endpoint}/{path}" if path else endpoint, data=body, headers=headers)
+    request = Request(f"{endpoint}/{path}" if path else endpoint, data=body, headers=headers, method=method)
     with OPENER.open(request, timeout=timeout) as response:
         raw = response.read(65537)
     if len(raw) > 65536:
         raise ValueError("OpenWA response exceeds the size limit.")
     result = json.loads(raw)
-    if not isinstance(result, dict):
-        raise ValueError("Expected an OpenWA JSON object.")
+    if not isinstance(result, kind):
+        raise ValueError("Unexpected OpenWA response.")
     return result
 
 
@@ -70,11 +74,57 @@ def send(row, idempotency_key, document=None):
                     filename=document_filename(document))
     else:
         data["text"] = row["body"][:4096]
-    result = call(path, data, idempotency_key=idempotency_key)
-    message_id = result["messageId"]
+        if row["choices"] and reports_votes():
+            return send_poll(data, row["choices"], idempotency_key)
+    return deliver(path, data, idempotency_key)
+
+
+def deliver(path, data, idempotency_key):
+    message_id = call(path, data, idempotency_key=idempotency_key)["messageId"]
     if not isinstance(message_id, str) or not message_id:
         raise ValueError("Missing OpenWA message ID.")
     return message_id
+
+
+def send_poll(text, choices, idempotency_key):
+    question, options, separate = answers.poll(choices)
+    poll = {"chatId": text["chatId"], "name": question, "options": options}
+    if separate:
+        # The message is too long for a question, so it goes first. It has arrived even if its answers can't.
+        message_id = deliver("messages/send-text", text, f"{idempotency_key}-text")
+        try:
+            return deliver("messages/send-poll", poll, idempotency_key)
+        except (OSError, ValueError, KeyError):
+            return message_id
+    try:
+        return deliver("messages/send-poll", poll, idempotency_key)
+    except HTTPError as error:
+        if error.code not in {400, 404, 422, 501}:
+            raise
+    # The gateway refused the poll without sending anything, so send the version that says what to type.
+    return deliver("messages/send-text", text, f"{idempotency_key}-text")
+
+
+LISTENING = {}
+
+
+def reports_votes():
+    """Whether this connection tells Teamdesk what people tap. One made before polls were used is updated here."""
+    session = provider_option('session', SESSION)
+    known, until = LISTENING.get(session, (False, 0))
+    if time.monotonic() < until:
+        return known
+    try:
+        hooks = [hook for hook in call("webhooks", timeout=5, kind=list)
+                 if hook.get("active") and "message.received" in hook["events"] and "/webhook/openwa" in hook["url"]]
+        for hook in hooks:
+            if "poll.vote" not in hook["events"]:
+                call(f"webhooks/{quote(hook['id'], safe='')}", {"events": [*hook["events"], "poll.vote"]}, timeout=5, method="PUT")
+        known = bool(hooks)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        known = False
+    LISTENING[session] = known, time.monotonic() + (3600 if known else 300)
+    return known
 
 
 def verified(raw, signature):
@@ -107,10 +157,35 @@ def sender_phone(sender):
 ATTACHMENTS = {"image": "Photo", "video": "Video", "sticker": "Sticker", "location": "Location", "contact": "Contact card"}
 
 
+def ingest_vote(vote):
+    """Queue a tapped answer, if it came from the person the question was sent to."""
+    poll, voter, selected = MESSAGE_KEY.search(str(vote.get("pollMessageId"))), vote.get("voterId"), vote.get("selectedOptions")
+    if not poll or not isinstance(voter, str) or not isinstance(selected, list) or len(selected) != 1:
+        return  # Nothing is selected when someone takes their answer back.
+    with transaction() as db:
+        # WhatsApp may rewrite the chat part of a message ID, but not this part.
+        question = db.execute("SELECT id,staff,choices FROM outbox WHERE provider='openwa' AND connection_id IS ? AND choices IS NOT NULL "
+                              "AND instr(detail,?) ORDER BY id DESC LIMIT 1", (connection_id(), f"_{poll[1]}")).fetchone()
+        if not question or selected[0] not in answers.labels(question["choices"]):
+            return
+        answer = answers.labels(question["choices"]).index(selected[0])
+        key = f"openwa:{provider_option('session', SESSION)}:vote:{poll[1]}:{vote.get('timestampMs')}:{answer}"
+        if db.execute("SELECT 1 FROM inbound WHERE id=?", (key,)).fetchone():
+            return
+    phone = sender_phone(voter)
+    with transaction() as db:
+        if phone and db.execute("SELECT 1 FROM staff WHERE id=? AND phone=?", (question["staff"], phone)).fetchone():
+            save_tap(db, key, question, answer, sent_at(now(), vote.get("timestamp")), "openwa")
+
+
 def ingest(event):
-    if event.get("event") != "message.received" or event.get("sessionId") != provider_option('session', SESSION):
+    if event.get("sessionId") != provider_option('session', SESSION):
         return
     message = event.get("data")
+    if event.get("event") == "poll.vote" and isinstance(message, dict):
+        return ingest_vote(message)
+    if event.get("event") != "message.received":
+        return
     if not isinstance(message, dict) or message.get("fromMe") is not False or message.get("isGroup"):
         return
     message_id, sender = message.get("id"), message.get("from")

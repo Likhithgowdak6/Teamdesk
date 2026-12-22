@@ -82,6 +82,14 @@ Use Python 3.11 or later. The demo creates its own database at data/demo.sqlite3
 
 Managers and owners can assign tasks and see team records. Employees have access to their own shifts and tasks. The simulator uses a role switcher for testing. “Help” shows available chat commands. Deadlines and work schedules use India Standard Time, with same-day shifts.
 
+## Tap instead of typing
+
+Messages that expect an answer come with choices to tap: **Start**, **Checklist**, **Done** and **Write an update** on a task, **Approve** and **Request changes** on a review, **Assign** and **Cancel** on a draft, and similar choices for attendance, reminders and agendas. Send `Menu` to see what you can do now. Typed commands keep working.
+
+WhatsApp only shows buttons for numbers on Meta's API. There, Teamdesk sends buttons, or a list when there are more than three choices. A phone linked through OpenWA sends the same choices as a poll. Teamdesk subscribes the connection to poll answers by itself. If a poll can't be sent, the message says what to type instead.
+
+An answer counts only from the person it was sent to. One about an older draft, review or day is refused with an explanation. Checking out before the shift ends asks first, because it can't be undone.
+
 ## Walkthrough commands
 
 | Send in WhatsApp | Result |
@@ -92,6 +100,7 @@ Managers and owners can assign tasks and see team records. Employees have access
 | `Ask Rahul to send the stock report by Friday at 5 pm weekly` | Create a weekly schedule. The task detail view lets a manager stop future occurrences. Daily and monthly schedules also work. |
 | `My agenda`, `Team agenda` | See what is overdue, due today and awaiting review. The team version is for managers and owners. |
 | `Reassign task 5 to Rahul Sharma` | Check who the task moves from and to, then reply `confirm`. |
+| `Task 5` | See a task and what you can do with it. |
 | `Task 5 checklist`, `Task 5 check 2`, `Task 5 uncheck 2` | Read a checklist, or tick items on your own task. |
 | `Approve task 5`, `Request changes on task 5: Attach the revised file` | Decide on work sent to you for review. |
 | `Stop updates`, `Start updates` | Turn automatic WhatsApp messages to you off or on. |

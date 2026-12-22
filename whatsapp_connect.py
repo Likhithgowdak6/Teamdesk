@@ -19,7 +19,8 @@ import teamdesk as app
 import whatsapp
 
 LOCKS = [threading.RLock() for _ in range(32)]
-WA_EVENTS = ["message.received", "session.status", "session.authenticated", "session.disconnected", "session.qr"]
+SESSION_EVENTS = ["session.status", "session.authenticated", "session.disconnected", "session.qr"]
+WA_EVENTS = ["message.received", "poll.vote", *SESSION_EVENTS]
 
 
 def lock(company):
@@ -182,7 +183,7 @@ def openwa_event(company, raw, signature):
         data = event.get("data")
         if not isinstance(data, dict):
             data = {}
-        if pending and connection is pending and behavior in WA_EVENTS[1:]:
+        if pending and connection is pending and behavior in SESSION_EVENTS:
             status = {"session.qr":"qr_ready", "session.authenticated":"ready",
                       "session.disconnected":"disconnected"}.get(behavior, data.get("status", "starting"))
             with lock(company):
@@ -196,7 +197,7 @@ def openwa_event(company, raw, signature):
                         if behavior == "session.qr":
                             fresh["qr_version"] = secrets.token_hex(8)
                         save_pending(company, "openwa", pending["state"], fresh, 3600)
-        if behavior == "message.received" and existing and existing.get("session") == event["sessionId"]:
+        if behavior in ("message.received", "poll.vote") and existing and existing.get("session") == event["sessionId"]:
             with saas.workspace(company):
                 openwa.ingest(event)
         return
