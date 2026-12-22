@@ -1,0 +1,44 @@
+plugins { id "com.android.application" }
+
+// signing/keystore.properties is created on this PC and must never be uploaded.
+def signing = new Properties()
+def signingFile = rootProject.file("signing/keystore.properties")
+if (signingFile.exists()) signingFile.withInputStream { signing.load(it) }
+
+android {
+    namespace "org.duckdns.teamdeskapp"
+    compileSdk 36
+    defaultConfig {
+        applicationId "org.duckdns.teamdeskapp"
+        minSdk 26
+        targetSdk 36
+        versionCode 1
+        versionName "1.0"
+    }
+    signingConfigs {
+        release {
+            if (signingFile.exists()) {
+                storeFile rootProject.file("signing/teamdesk.jks")
+                storePassword signing["password"]
+                keyAlias "teamdesk"
+                keyPassword signing["password"]
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt")
+            signingConfig signingConfigs.release
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation "com.google.androidbrowserhelper:androidbrowserhelper:2.8.0"
+}

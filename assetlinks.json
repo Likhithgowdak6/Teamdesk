@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "org.duckdns.teamdeskapp",
+    "sha256_cert_fingerprints": ["AA:0E:A7:BC:3B:A9:18:89:7E:40:42:BE:FD:18:72:EC:A9:D3:39:E9:9B:73:11:CA:39:ED:B5:04:A2:97:0D:E7"]
+  }
+}]
