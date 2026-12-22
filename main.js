@@ -8,6 +8,10 @@ const paths = {
   dashboard: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   attendance: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   tasks: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/>',
+  projects: '<path d="M3 7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  review: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+  up: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
+  down: '<path d="M12 5v14m-6-6 6 6 6-6"/>',
   reminders: '<path d="M18 8a6 6 0 0 0-12 0c0 7-2 7-2 9h16c0-2-2-2-2-9m-8 12a2 2 0 0 0 4 0"/>',
   chat: '<path d="M20 11.5a8 8 0 0 1-8 8 9 9 0 0 1-3.8-.9L4 20l1.4-4.2A8 8 0 1 1 20 11.5Z"/><path d="M8.5 12h.1m3.4 0h.1m3.4 0h.1"/>',
   team: '<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-15a3 3 0 0 1 0 6m5 9v-2a4 4 0 0 0-3-3.8"/>',
@@ -27,11 +31,14 @@ const paths = {
   more: '<path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3"/>',
 };
 const pages = {
-  dashboard: "Overview", attendance: "Attendance", tasks: "Tasks", reminders: "Reminders",
+  dashboard: "Overview", attendance: "Attendance", tasks: "Tasks", projects: "Projects", reminders: "Reminders",
   chat: "WhatsApp", reports: "Reports", team: "Team directory", settings: "Settings",
   documents: "Documents", ledger: "Ledger",
   billing: "Billing",
 };
+const reviewLabels = { pending: "Awaiting review", changes: "Changes requested" };
+const historyLabels = { submitted: "Sent for review", approved: "Approved", changes: "Changes requested",
+  reassigned: "Reassigned", edited: "Details updated", checklist: "Checklist" };
 const statuses = ["assigned", "started", "paused", "completed"];
 const transitions = { assigned: ["started", "completed"], started: ["paused", "completed"], paused: ["started", "completed"], completed: [] };
 const zone = { timeZone: "Asia/Kolkata" };
@@ -51,6 +58,7 @@ function initials(name) {
 function avatar(member) {
   return `<span class="avatar tone-${member.id % 6}" aria-hidden="true">${esc(initials(member.name))}</span>`;
 }
+function plural(count, word) { return `${count} ${word}${count === 1 ? "" : "s"}`; }
 function badge(status) {
   return `<span class="badge ${esc(status.toLowerCase().replaceAll(" ", "-"))}">${esc(status)}</span>`;
 }
@@ -149,10 +157,8 @@ function overview() {
     const row = todayStatus.get(member.id);
     return [personCell(member), badge(row ? row.status : leave.get(member.id) || "Not checked in"), row ? time(row.clock_in) : "-", row ? duration(row.worked_minutes) : "-"];
   });
-  const activeTasks = tasks.filter(task => task.status !== "completed").slice(0, 4);
-  const taskList = activeTasks.length ? `<ul class="list">${activeTasks.map(task => `<li><span class="metric-icon">${icon("tasks")}</span>
-    <div><b>${esc(task.title)}</b><small>${esc(task.assignee)} · ${deadline(task.due)}</small></div>${badge(task.status)}</li>`).join("")}</ul>`
-    : empty("You’re all caught up on tasks.");
+  const activeTasks = byUrgency(tasks.filter(task => task.status !== "completed")).slice(0, 4);
+  const taskList = activeTasks.length ? taskRows(activeTasks) : empty("You’re all caught up on tasks.");
   const upcoming = reminders.filter(item => !item.done).slice(0, 3);
   const reminderList = upcoming.length ? `<ul class="list">${upcoming.map(item => `<li><span class="metric-icon amber">${icon("reminders")}</span>
     <div><b>${esc(item.title)}</b><small>${deadline(item.due)}</small></div></li>`).join("")}</ul>` : empty("No reminders are scheduled.");
@@ -164,7 +170,7 @@ function overview() {
     <section class="metrics" aria-label="Daily metrics">${metric("Working now", checkedIn, "attendance", "green")}${metric("On break", onBreak, "pause", "amber")}
     ${metric("Open tasks", tasks.length - completed, "tasks", "")}${metric("Completed tasks", completed, "reports", "blue")}</section>
     <div class="dashboard-grid">${panel(manager() ? "Team attendance" : "Today’s attendance", table(["Team member", "Status", "Check-in", "Worked"], people), link("Attendance", "attendance"))}
-    <div class="stack">${panel("Open tasks", taskList, link("Task board", "tasks"))}${manager() ? panel("Upcoming reminders", reminderList, link("View", "reminders")) : ""}</div></div>
+    <div class="stack">${manager() ? reviewQueue() : ""}${panel("Open tasks", taskList, link("Task board", "tasks"))}${manager() ? panel("Upcoming reminders", reminderList, link("View", "reminders")) : ""}</div></div>
     <div class="activity-section">${panel("Recent activity", table(["Team member", "Activity", "When"],
       state.data.activity.map(item => [esc(item.name), esc(item.detail), deadline(item.at)]), "No activity yet."))}</div>`;
 }
@@ -197,16 +203,167 @@ function attendancePage() {
     ${panel("Attendance register", rangeForm() + register)}</div>`;
 }
 
-function tasksPage() {
-  const lanes = statuses.map(status => {
-    const tasks = state.data.tasks.filter(item => item.status === status);
-    const cards = tasks.map(task => `<button type="button" class="task-card" data-action="task-details" data-id="${task.id}">
+const filterNames = ["project", "assignee", "status", "priority", "due", "due_from", "due_to"];
+/** The view and filters live in the address, so links and the Back button return to the same list. */
+function taskView() {
+  const params = new URLSearchParams(location.hash.split("/")[1] || "");
+  const view = params.get("view");
+  return { view: view === "list" || (view === "workload" && manager()) ? view : "board",
+    filters: Object.fromEntries(filterNames.map(name => [name, params.get(name) || ""])) };
+}
+function taskLink(view, filters) {
+  const params = new URLSearchParams({ view });
+  for (const name of filterNames) if (filters[name]) params.set(name, filters[name]);
+  return `#tasks/${params}`;
+}
+
+/** The server applies the same rules to an export, in filter_tasks(). */
+function matches(task, filters) {
+  const { project, assignee, status, priority, due } = filters;
+  if (project && (project === "none" ? task.project !== null : String(task.project) !== project)) return false;
+  if (assignee && task.staff !== (assignee === "me" ? state.data.actor.id : Number(assignee))) return false;
+  if (status === "open" ? task.status === "completed" : status === "review" ? task.group !== "review" : status && task.status !== status) return false;
+  if (priority && task.priority !== priority) return false;
+  if (due === "today" || due === "overdue") return task.group === due;
+  if (due === "none") return !task.due;
+  if (due === "week" || due === "dates") {
+    const [from, to] = due === "week" ? [state.data.today, daysLater(6)] : [filters.due_from, filters.due_to];
+    const date = task.due?.slice(0, 10);
+    return Boolean(date) && (!from || date >= from) && (!to || date <= to);
+  }
+  return true;
+}
+function daysLater(count) {
+  return new Date(Date.parse(`${state.data.today}T00:00:00Z`) + count * 86400000).toISOString().slice(0, 10);
+}
+/** Open work first, soonest deadline at the top; finished tasks last, newest first. */
+function byUrgency(tasks) {
+  const rank = task => task.status === "completed" ? "z" : task.due || "y";
+  return [...tasks].sort((a, b) => rank(a).localeCompare(rank(b)) || b.id - a.id);
+}
+
+function taskMarks(task) {
+  return (reviewLabels[task.review] ? badge(reviewLabels[task.review]) : "")
+    + (task.group === "overdue" ? badge("Overdue") : "")
+    + (task.items ? `<span class="badge progress">${task.items_done} of ${task.items} done</span>` : "");
+}
+function taskRows(tasks) {
+  return `<ul class="task-list">${tasks.map(task => `<li><button type="button" class="task-row" data-action="task-details" data-id="${task.id}">
+    <span><b>${esc(task.title)}</b><small>#${task.id} · ${esc(task.assignee)}${task.project_name ? ` · ${esc(task.project_name)}` : ""}</small></span>
+    <span class="task-due">${deadline(task.due)}</span>
+    <span class="task-marks">${taskMarks(task)}${task.priority === "normal" ? "" : badge(task.priority)}${badge(task.status)}</span></button></li>`).join("")}</ul>`;
+}
+function taskBoard(tasks) {
+  return `<div class="board">${statuses.map(status => {
+    const lane = tasks.filter(item => item.status === status);
+    const cards = lane.map(task => `<button type="button" class="task-card" data-action="task-details" data-id="${task.id}">
       <small>#${task.id} · ${esc(task.assignee)}</small><strong>${esc(task.title)}</strong>
-      ${badge(task.priority)}<small class="task-meta">${deadline(task.due)}</small></button>`).join("");
-    return `<section class="lane"><h2>${status}<span>${tasks.length}</span></h2>${cards}</section>`;
+      <span class="task-marks">${badge(task.priority)}${taskMarks(task)}</span>
+      <small class="task-meta">${deadline(task.due)}${task.project_name ? `<br>${esc(task.project_name)}` : ""}</small></button>`).join("");
+    return `<section class="lane"><h2>${status}<span>${lane.length}</span></h2>${cards}</section>`;
+  }).join("")}</div>`;
+}
+
+function options(choices, selected) {
+  return choices.map(([value, label]) => `<option value="${esc(value ?? "")}" ${String(value ?? "") === String(selected ?? "") ? "selected" : ""}>${esc(label)}</option>`).join("");
+}
+function select(label, name, choices, selected, extra = "") {
+  return `<label class="field">${label}<select class="control" name="${name}" ${extra}>${options(choices, selected)}</select></label>`;
+}
+function projectLabel(project) { return project.client ? `${project.name} · ${project.client}` : project.name; }
+
+function taskFilters(filters) {
+  const named = new Map();
+  for (const task of state.data.tasks) if (task.project) named.set(task.project, projectLabel({ name: task.project_name, client: task.client }));
+  for (const project of state.data.projects) named.set(project.id, projectLabel(project) + (project.archived ? " (archived)" : ""));
+  const people = [["", "Anyone"], ["me", "Me"], ...state.data.staff.filter(member => member.id !== state.data.actor.id).map(member => [member.id, member.name])];
+  const dates = filters.due === "dates" ? `<label class="field">From<input class="control" type="date" name="due_from" value="${esc(filters.due_from)}"></label>
+    <label class="field">To<input class="control" type="date" name="due_to" value="${esc(filters.due_to)}"></label>` : "";
+  const active = filterNames.filter(name => filters[name]).length;
+  return `<details class="filters" ${wide.matches || active ? "open" : ""}><summary>Filters${active ? ` · ${active} on` : ""}</summary><form id="task-filters">
+    ${select("Project", "project", [["", "All projects"], ["none", "No project"], ...named], filters.project)}
+    ${manager() ? select("Assigned to", "assignee", people, filters.assignee) : ""}
+    ${select("Status", "status", [["", "Any status"], ["open", "Open"], ...statuses.map(status => [status, status[0].toUpperCase() + status.slice(1)]), ["review", "Awaiting review"]], filters.status)}
+    ${select("Priority", "priority", [["", "Any priority"], ["high", "High"], ["normal", "Normal"], ["low", "Low"]], filters.priority)}
+    ${select("Deadline", "due", [["", "Any deadline"], ["overdue", "Overdue"], ["today", "Due today"], ["week", "Next 7 days"], ["none", "No deadline"], ["dates", "Choose dates"]], filters.due)}
+    ${dates}</form></details>`;
+}
+
+function quickFilters(view, filters) {
+  const quick = [["My work", { assignee: "me", status: "open" }], ["Due today", { due: "today" }], ["Overdue", { due: "overdue" }], ["Awaiting review", { status: "review" }]];
+  return quick.map(([label, wanted]) => {
+    const on = Object.entries(wanted).every(([name, value]) => filters[name] === value);
+    const applied = { ...filters, ...wanted };
+    const cleared = { ...filters, ...Object.fromEntries(Object.keys(wanted).map(name => [name, ""])) };
+    const count = state.data.tasks.filter(task => matches(task, applied)).length;
+    return `<a class="chip" href="${esc(taskLink(view, on ? cleared : applied))}" ${on ? 'aria-current="true"' : ""}>${label}<span>${count}</span></a>`;
   }).join("");
-  return header("Tasks", "Open a task to update progress and see its history.",
-    manager() ? button("Assign task", "new-task", "plus", "primary") : "") + `<div class="board">${lanes}</div>`;
+}
+
+function tasksPage() {
+  const { view, filters } = taskView();
+  const views = [["board", "Board"], ["list", "List"], ...(manager() ? [["workload", "Workload"]] : [])];
+  const tabs = `<nav class="segmented" aria-label="Task views">${views.map(([id, label]) =>
+    `<a href="${esc(taskLink(id, filters))}" ${id === view ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
+  const heading = header("Tasks", "Open a task to update progress and see its history.",
+    button("Export CSV", "export-tasks", "download") + (manager() ? button("Assign task", "new-task", "plus", "primary") : ""));
+  if (view === "workload") return `${heading}<div class="task-tools">${tabs}</div>${workload()}`;
+  const tasks = state.data.tasks.filter(task => matches(task, filters));
+  const filtered = filterNames.some(name => filters[name]);
+  const summary = filtered ? `<p class="result-line">Showing ${tasks.length} of ${plural(state.data.tasks.length, "task")}. <a href="${esc(taskLink(view, {}))}">Clear filters</a></p>` : "";
+  const list = tasks.length ? taskRows(byUrgency(tasks)) : empty(filtered ? "No tasks match these filters." : "No tasks yet.");
+  return `${heading}<div class="task-tools">${tabs}<div class="chips">${quickFilters(view, filters)}</div></div>
+    ${taskFilters(filters)}${summary}${view === "list" ? `<section class="panel">${list}</section>` : taskBoard(tasks)}`;
+}
+
+function workload() {
+  const columns = [["Open", { status: "open" }], ["Due today", { due: "today" }], ["Overdue", { due: "overdue" }], ["Awaiting review", { status: "review" }]];
+  const people = state.data.staff.map(member => ({ member, counts: columns.map(([, filters]) =>
+    state.data.tasks.filter(task => matches(task, { ...filters, assignee: String(member.id) })).length) }))
+    .sort((a, b) => b.counts[2] - a.counts[2] || b.counts[0] - a.counts[0]);
+  const rows = people.map(({ member, counts }) => [personCell(member), ...counts.map((count, index) => {
+    const [label, filters] = columns[index];
+    return count ? `<a class="count-link ${label === "Overdue" ? "late" : ""}" href="${esc(taskLink("list", { ...filters, assignee: member.id }))}"
+      aria-label="${esc(`${label} for ${member.name}: ${count}. Show these tasks`)}">${count}</a>` : '<span class="none">0</span>';
+  })]);
+  const meanings = [["Open", "Every task that isn’t completed, including the ones in the other columns."],
+    ["Due today", "The deadline is still ahead, later today (IST)."], ["Overdue", "The deadline has passed and the work hasn’t been sent for review."],
+    ["Awaiting review", "The work is done and the reviewer hasn’t decided yet."]];
+  return panel("Workload by person", table(["Team member", ...columns.map(([label]) => label)], rows)
+    + `<dl class="meanings">${meanings.map(([label, meaning]) => `<div><dt>${label}</dt><dd>${meaning}</dd></div>`).join("")}</dl>`,
+    "", "Select a number to see those tasks.");
+}
+
+function reviewQueue() {
+  const waiting = state.data.tasks.filter(task => task.group === "review" && task.reviewer === state.data.actor.id);
+  const rows = waiting.map(task => `<li><span class="metric-icon amber">${icon("review")}</span><div><b>${esc(task.title)}</b>
+    <small>#${task.id} · from ${esc(task.assignee)}${task.items ? ` · ${task.items_done} of ${task.items} checklist items done` : ""}</small></div>
+    <button type="button" class="button" data-action="task-details" data-id="${task.id}">Review</button></li>`).join("");
+  return panel("Waiting for your review", rows ? `<ul class="list">${rows}</ul>` : empty("Nothing is waiting for you. Tasks you’re set to review appear here once they’re done."),
+    waiting.length ? `<span class="count">${waiting.length}</span>` : "");
+}
+
+function projectsPage() {
+  const { projects, templates } = state.data;
+  const active = projects.filter(project => !project.archived), archived = projects.filter(project => project.archived);
+  const row = project => `<li><span class="metric-icon">${icon("projects")}</span><div><b>${esc(project.name)}</b>
+    <small>${project.client ? `${esc(project.client)} · ` : ""}${project.open} open of ${plural(project.tasks, "task")}</small></div>
+    <span class="row-actions"><a class="button" href="${esc(taskLink("list", { project: project.id }))}" aria-label="Show tasks in ${esc(project.name)}">Tasks</a>
+    ${project.archived ? `<button type="button" class="button" data-action="project-restore" data-id="${project.id}">Restore</button>`
+      : `<button type="button" class="button" data-action="project-edit" data-id="${project.id}">Edit</button>
+        <button type="button" class="button" data-action="project-archive" data-id="${project.id}">Archive</button>`}</span></li>`;
+  const templateRow = item => `<li><span class="metric-icon blue">${icon("documents")}</span><div><b>${esc(item.name)}</b>
+    <small>${esc(item.priority)} priority${item.checklist.length ? ` · ${plural(item.checklist.length, "checklist item")}` : ""}</small></div>
+    <span class="row-actions"><button type="button" class="button" data-action="template-use" data-id="${item.id}">Use</button>
+    <button type="button" class="button" data-action="template-edit" data-id="${item.id}">Edit</button>
+    <button type="button" class="button" data-action="template-delete" data-id="${item.id}">Delete</button></span></li>`;
+  return header("Projects", "Group work by project or client, and keep tasks you assign often as templates.",
+    button("New template", "template-new", "plus") + button("New project", "project-new", "plus", "primary"))
+    + `<div class="stack">${panel("Active projects", active.length ? `<ul class="list">${active.map(row).join("")}</ul>`
+      : empty("No projects yet. Tasks work without one, so add a project when you want to group them."))}
+    ${archived.length ? `<details class="panel guide"><summary>Archived projects · ${archived.length}</summary><ul class="list">${archived.map(row).join("")}</ul></details>` : ""}
+    ${panel("Task templates", templates.length ? `<ul class="list">${templates.map(templateRow).join("")}</ul>`
+      : empty("No templates yet. Create one here, or open a task and choose Save as template."))}</div>`;
 }
 
 function remindersPage() {
@@ -230,10 +387,10 @@ function chatMessages() {
 function commandList() {
   const name = state.data.staff.find(item => item.role === "employee")?.name || state.data.actor.name;
   const task = state.data.tasks.find(item => item.staff === state.data.actor.id && item.status === "assigned");
-  const commands = ["In", "Start break", "Back from break", "Out", "My tasks", "My attendance this week"];
+  const commands = ["In", "Start break", "Back from break", "Out", "My tasks", "My agenda", "My attendance this week"];
   if (task) commands.push(`Task ${task.id} started`);
   if (manager()) commands.push(`Ask ${name} to review the handoff by 5 tomorrow`, "Team attendance this month",
-    "Daily summary", "Remind me to call the client at 10 tomorrow");
+    "Team agenda", "Daily summary", "Remind me to call the client at 10 tomorrow");
   if (owner()) commands.push("My documents", "Record received INR 2500 from Acme", "Ledger this month");
   return commands.map(command => `<button class="button" type="button" data-action="prefill" data-text="${esc(command)}">${esc(command)}</button>`).join("");
 }
@@ -321,7 +478,7 @@ function threadMessages() {
     shown = date;
     const sent = entry.side === "bot";
     const label = sent ? `<small>${entry.sender ? esc(entry.sender) : "Automatic message"}</small>` : "";
-    const status = sent && deliveryLabels[entry.status];
+    const status = sent && (deliveryLabels[entry.status] || (entry.channel === "notice" && !state.data.demo ? "Not sent to WhatsApp" : ""));
     const problem = status && !["Sent", "Sending…"].includes(status);
     return `${divider}<article class="bubble ${sent ? entry.sender ? "user" : "user auto" : ""}">${label}${esc(entry.body)}<time
       class="${problem ? "problem" : ""}" datetime="${esc(entry.at)}">${time(entry.at)}${status ? ` · ${status}` : ""}</time></article>`;
@@ -331,9 +488,11 @@ function threadMessages() {
 function liveGuide() {
   const groups = [
     ["Attendance", ["In", "Out", "Break", "End break"]],
-    ["Tasks", ["My tasks", "Task 12 start", "Task 12 pause", "Task 12 done", "Done"]],
+    ["Tasks", ["My agenda", "My tasks", "Task 12 start", "Task 12 pause", "Task 12 done", "Done", "Task 12 checklist", "Task 12 check 1"]],
     ["Reminders", ["Remind me to call the client at 10 tomorrow", "Reminder 3 done"]],
-    ["Managers", ["Team tasks", "Task report this week", "Daily summary", "Team attendance this month"]],
+    ["Managers", ["Ask Rahul to send the stock report by 5 tomorrow", "Reassign task 12 to Rahul", "Approve task 12",
+      "Request changes on task 12: Attach the revised file", "Team agenda", "Team tasks", "Task report this week", "Daily summary", "Team attendance this month"]],
+    ["Your choice", ["Stop updates", "Start updates"]],
   ];
   const list = groups.map(([title, commands]) => `<div><b>${title}</b><p class="command-chips">${commands.map(command =>
     `<code>${esc(command)}</code>`).join(" ")}</p></div>`).join("");
@@ -418,12 +577,32 @@ function settingsPage() {
     ${available.openwa ? button("Connect OpenWA", "provider-openwa", "settings") : ""}</div>
     <div id="provider-status" class="form-grid" aria-live="polite"></div>
     ${!available.meta && !available.openwa ? '<p class="help">WhatsApp onboarding is not configured on this server.</p>' : ""}</div>` : "";
-  return header("Settings", "Configure working hours, weekly days off, and holidays.")
-    + `<div class="split">${panel("Work schedule", form)}${panel("WhatsApp connection", `<div class="panel-body form-grid"><p class="help">${connection}</p>${providerControl}</div>`)}</div>`;
+  return header("Settings", "Configure working hours, WhatsApp messages, and holidays.")
+    + `<div class="split">${panel("Work schedule", form)}<div class="stack">
+    ${panel("WhatsApp connection", `<div class="panel-body form-grid"><p class="help">${connection}</p>${providerControl}</div>`)}
+    ${panel("Optional WhatsApp notices", noticesForm())}</div></div>`;
+}
+
+function noticesForm() {
+  const { settings, staff } = state.data;
+  const managers = staff.filter(member => member.role !== "employee");
+  const people = staff.map(member => `<label><input type="checkbox" name="recipients" value="${member.id}" ${member.alerts === "on" ? "checked" : ""}
+    ${member.alerts === "off" ? "disabled" : ""}>${esc(member.name)}${member.alerts === "off" ? " (turned off by them)" : ""}</label>`).join("");
+  return `<div class="panel-body"><form id="notices-form" class="form-grid">
+    <p class="help">All of these are off until you turn them on, and only go to the people ticked below.</p>
+    <div class="checks"><label><input type="checkbox" name="morning_agenda" ${settings.morning_agenda ? "checked" : ""}>Send each person a morning agenda on working days</label></div>
+    <label class="field">Agenda time (IST)<input class="control" type="time" name="agenda_time" value="${esc(settings.agenda_time)}" required></label>
+    ${select("Reminder before a deadline", "remind_before", [[0, "Off"], [15, "15 minutes before"], [30, "30 minutes before"], [60, "1 hour before"], [120, "2 hours before"], [1440, "1 day before"]], settings.remind_before)}
+    ${select("Alert a manager when a task stays overdue", "escalate_after", [[0, "Off"], [1, "After 1 hour"], [4, "After 4 hours"], [24, "After 1 day"], [48, "After 2 days"]], settings.escalate_after)}
+    ${select("If the task has no reviewer, alert", "escalate_to", [["", "Choose a manager"], ...managers.map(member => [member.id, member.name])], settings.escalate_to)}
+    <p class="help">Overdue alerts are sent once per missed deadline, during working hours.</p>
+    <fieldset><legend>People who agreed to these messages</legend><div class="checks">${people}</div></fieldset>
+    <p class="help">Tick someone only after they agree. Anyone can send “Stop updates” on WhatsApp to stop all automatic messages.</p>
+    <p class="error" hidden></p><div><button type="submit" class="button primary">Save notices</button></div></form></div>`;
 }
 
 
-const views = { dashboard: overview, attendance: attendancePage, tasks: tasksPage, reminders: remindersPage,
+const views = { dashboard: overview, attendance: attendancePage, tasks: tasksPage, projects: projectsPage, reminders: remindersPage,
   chat: chatPage, reports: reportsPage, team: teamPage, settings: settingsPage, documents: documentsPage, ledger: ledgerPage,
   billing: billingPage };
 
@@ -431,7 +610,7 @@ function pagesForActor() {
   return Object.keys(pages).filter(page => {
     if (page === "billing") return owner() && Boolean(state.data.billing);
     if (["settings", "documents", "ledger"].includes(page)) return owner();
-    if (page === "reminders" || page === "team") return manager();
+    if (["reminders", "team", "projects"].includes(page)) return manager();
     return true;
   });
 }
@@ -461,6 +640,7 @@ function render() {
   const tabs = ["dashboard", "attendance", "tasks", "chat"].map(id => `<a href="#${id}"
     ${state.page === id ? 'aria-current="page"' : ""}>${icon(id)}${id === "dashboard" ? "Home" : pages[id]}${id === "chat" ? unreadBadge() : ""}</a>`).join("");
   const elsewhere = !["dashboard", "attendance", "tasks", "chat"].includes(state.page);
+  const filter = document.activeElement?.closest("#task-filters") && document.activeElement.name;
   app.innerHTML = `<div class="shell"><aside class="sidebar" id="sidebar">${brand()}
     <div class="workspace-mark"><span class="workspace-icon">${esc(initials(data.settings.organization))}</span><div>
     <b>${esc(data.settings.organization)}</b><small>${data.demo ? "Demo workspace" : "Workspace"}</small></div></div>
@@ -472,6 +652,7 @@ function render() {
     </div></header><div class="content">${views[state.page]()}</div></main>
     <nav class="tabbar" aria-label="Main">${tabs}<button class="mobile-menu ${elsewhere ? "current" : ""}" type="button"
       data-action="toggle-menu" aria-controls="sidebar" aria-expanded="false">${icon("more")}More</button></nav></div>`;
+  if (filter) document.querySelector(`#task-filters [name="${filter}"]`)?.focus();
   scrollChat();
 }
 
@@ -527,9 +708,10 @@ function totalUnread(conversations) { return conversations.reduce((total, row) =
 
 async function navigate() {
   if (!state.data || !await loadInbox()) return;
+  const previous = state.page;
   render();
   if (state.page === "settings") void updateProviderStatus();
-  window.scrollTo(0, 0);
+  if (state.page !== "tasks" || previous !== "tasks") window.scrollTo(0, 0);
 }
 
 function openDialog(title, body) {
@@ -542,15 +724,93 @@ function formDialog(title, id, fields, label) {
   openDialog(title, `<form id="${id}" class="form-grid"><p class="dialog-error" hidden></p>${fields}
     <div class="dialog-actions">${button("Cancel", "close-dialog")}<button class="button primary" type="submit">${label}</button></div></form>`);
 }
-function taskForm(assignee) {
-  const people = state.data.staff.map(member => `<option value="${member.id}" ${member.id === assignee ? "selected" : ""}>${esc(member.name)}</option>`).join("");
-  formDialog("Assign a task", "task-form", `<label class="field">Task name<input class="control" name="title" maxlength="150" autofocus required></label>
-    <label class="field">Assign to<select class="control" name="staff" required><option value="">Choose a team member</option>${people}</select></label>
-    <div class="two-fields"><label class="field">Due (IST)<input class="control" name="due" type="datetime-local"></label>
-    <label class="field">Priority<select class="control" name="priority"><option value="normal">Normal</option><option value="high">High</option>
-    <option value="low">Low</option></select></label></div>
-    <label class="field">Repeat<select class="control" name="repeat"><option value="">Never</option>
-    <option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select></label>`, "Assign task");
+function itemRow(item = {}) {
+  const control = (action, symbol, label) => `<button type="button" class="button icon-only" data-action="${action}" aria-label="${label}">${icon(symbol)}</button>`;
+  return `<li class="item-row" ${item.id ? `data-item="${item.id}"` : ""}><input class="control" aria-label="Checklist item" maxlength="200" value="${esc(item.title)}">
+    ${control("item-up", "up", "Move up")}${control("item-down", "down", "Move down")}${control("item-remove", "close", "Remove item")}</li>`;
+}
+function checklistEditor(items = []) {
+  return `<fieldset class="items"><legend>Checklist</legend><ol class="item-rows">${items.map(itemRow).join("")}</ol>
+    ${button("Add item", "item-add", "plus")}</fieldset>`;
+}
+function readItems(form) {
+  return [...form.querySelectorAll(".item-row")].map(row => ({ id: row.dataset.item ? Number(row.dataset.item) : null, title: row.querySelector("input").value.trim() }))
+    .filter(item => item.title);
+}
+function instructionsField(value) {
+  return `<label class="field">Instructions<textarea class="control" name="description" rows="3" maxlength="2000">${esc(value)}</textarea></label>`;
+}
+function priorityField(value = "normal") {
+  return select("Priority", "priority", [["normal", "Normal"], ["high", "High"], ["low", "Low"]], value);
+}
+/** Fields shared by assigning and editing. A task that is already in an archived project can stay in it. */
+function sharedTaskFields(task = {}) {
+  const projects = state.data.projects.filter(project => !project.archived || project.id === task.project).map(project => [project.id, projectLabel(project)]);
+  const reviewers = state.data.staff.filter(member => member.role !== "employee" && member.id !== task.staff).map(member => [member.id, member.name]);
+  return { project: select("Project", "project", [["", "No project"], ...projects], task.project),
+    due: `<label class="field">Due (IST)<input class="control" name="due" type="datetime-local" value="${esc(task.due?.slice(0, 16))}"></label>`,
+    reviewer: select("Review before it’s complete", "reviewer", [["", "No review needed"], ...reviewers.map(([id, name]) => [id, `Reviewed by ${name}`])], task.reviewer) };
+}
+function taskForm(assignee, template) {
+  const people = [["", "Choose a team member"], ...state.data.staff.map(member => [member.id, member.name])];
+  const fields = sharedTaskFields();
+  const templates = state.data.templates.length ? select("Start from a template", "template", [["", "Blank task"], ...state.data.templates.map(item => [item.id, item.name])], template?.id, 'id="template-choice"') : "";
+  formDialog("Assign a task", "task-form", `<input type="hidden" name="request" value="${requestId()}">${templates}
+    <label class="field">Task name<input class="control" name="title" maxlength="150" value="${esc(template?.title)}" autofocus required></label>
+    ${select("Assign to", "staff", people, assignee || "", "required")}
+    <div class="two-fields">${fields.due}${priorityField(template?.priority)}</div>
+    <div class="two-fields">${fields.project}${select("Repeat", "repeat", [["", "Never"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"]], "")}</div>
+    <details class="more" ${template ? "open" : ""}><summary>Instructions, checklist and review</summary><div class="form-grid">
+    ${instructionsField(template?.description)}${checklistEditor(template?.checklist.map(title => ({ title })))}${fields.reviewer}</div></details>`, "Assign task");
+}
+/** Sent with a new task, so tapping twice or retrying on a poor connection can't create it twice. */
+function requestId() { return Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(36)).join("-"); }
+
+function editTaskForm(task) {
+  const fields = sharedTaskFields(task);
+  const repeats = task.repeating ? '<p class="help">Future repeats copy these details. Their schedule stays the same.</p>' : "";
+  formDialog(`Edit task #${task.id}`, "task-edit-form", `<input type="hidden" name="id" value="${task.id}">
+    <input type="hidden" name="known" value="${esc(JSON.stringify(task.checklist.map(item => item.id)))}">
+    <label class="field">Task name<input class="control" name="title" maxlength="150" value="${esc(task.title)}" required></label>
+    <div class="two-fields">${fields.due}${priorityField(task.priority)}</div>${fields.project}
+    ${instructionsField(task.description)}${checklistEditor(task.checklist)}${fields.reviewer}${repeats}`, "Save changes");
+}
+function reassignForm(task) {
+  const people = state.data.staff.filter(member => member.id !== task.staff && member.id !== task.reviewer).map(member => [member.id, member.name]);
+  const notes = [`${esc(task.assignee)}’s recorded time and updates stay on the task.`, task.status === "started" ? "The timer stops until the new person starts." : "",
+    task.repeating ? "Future repeats go to the new person too." : ""];
+  formDialog(`Reassign task #${task.id}`, "reassign-form", `<input type="hidden" name="id" value="${task.id}"><input type="hidden" name="from" value="${task.staff}">
+    <p class="help">${esc(task.title)}</p>${select("Give it to", "staff", [["", "Choose a team member"], ...people], "", "required")}
+    <p class="help">${notes.filter(Boolean).join(" ")}</p>`, "Reassign");
+}
+function changesForm(task) {
+  formDialog("Request changes", "changes-form", `<input type="hidden" name="id" value="${task.id}"><input type="hidden" name="submission" value="${task.submission}">
+    <p class="help">${esc(task.title)} goes back to ${esc(task.assignee)} with your note.</p>
+    <label class="field">What needs to change<textarea class="control" name="note" rows="3" maxlength="500" autofocus required></textarea></label>`, "Request changes");
+}
+function projectForm(project = {}) {
+  const clients = [...new Set(state.data.projects.map(item => item.client).filter(Boolean))];
+  formDialog(project.id ? "Edit project" : "New project", "project-form", `<input type="hidden" name="id" value="${project.id ?? ""}">
+    <label class="field">Project name<input class="control" name="name" maxlength="80" value="${esc(project.name)}" autofocus required></label>
+    <label class="field">Client (optional)<input class="control" name="client" maxlength="80" value="${esc(project.client)}" list="clients"></label>
+    <datalist id="clients">${clients.map(client => `<option value="${esc(client)}"></option>`).join("")}</datalist>`, project.id ? "Save project" : "Create project");
+}
+function archiveDialog(project) {
+  const repeating = project.repeating ? ` Its ${plural(project.repeating, "repeating task")} will carry on, without a project.` : "";
+  openDialog(`Archive ${esc(project.name)}?`, `<div class="form-grid"><p class="help">Its ${plural(project.tasks, "task")} and their history stay where they are.
+    New tasks can’t be added to it.${repeating} You can restore it at any time.</p><div class="dialog-actions">${button("Cancel", "close-dialog")}
+    <button type="button" class="button primary" data-action="project-archive-now" data-id="${project.id}">Archive project</button></div></div>`);
+}
+function templateForm(template = {}) {
+  formDialog(template.id ? "Edit template" : "New template", "template-form", `<input type="hidden" name="id" value="${template.id ?? ""}">
+    <label class="field">Template name<input class="control" name="name" maxlength="80" value="${esc(template.name)}" autofocus required></label>
+    <label class="field">Task name<input class="control" name="title" maxlength="150" value="${esc(template.title)}" required></label>
+    ${instructionsField(template.description)}${priorityField(template.priority)}${checklistEditor((template.checklist || []).map(title => ({ title })))}`, "Save template");
+}
+function deleteTemplateDialog(template) {
+  openDialog(`Delete ${esc(template.name)}?`, `<div class="form-grid"><p class="help">Tasks already made from this template don’t change.</p>
+    <div class="dialog-actions">${button("Cancel", "close-dialog")}<button type="button" class="button primary" data-action="template-delete-now"
+      data-id="${template.id}">Delete template</button></div></div>`);
 }
 function leaveForm() {
   const people = state.data.staff.map(member => `<option value="${member.id}">${esc(member.name)}</option>`).join("");
@@ -629,23 +889,66 @@ async function updateProviderStatus() {
     panel.textContent = statuses[result.status] || "";
   }
 }
+const taskButton = (label, action, task, extra = "", style = "") =>
+  `<button type="button" class="button ${style}" data-action="${action}" data-id="${task.id}" ${extra}>${label}</button>`;
+
+function reviewSection(task) {
+  if (task.review === "changes") {
+    const request = task.history.filter(event => event.kind === "changes").pop();
+    return `<p class="notice"><b>${esc(request.name)} asked for changes:</b> ${esc(request.note)}</p>`;
+  }
+  if (task.review !== "pending") return "";
+  if (task.reviewer !== state.data.actor.id) return `<p class="notice">Waiting for ${esc(task.reviewer_name)} to review this.</p>`;
+  return `<div class="notice review-box"><b>${esc(task.assignee)}’s work is ready for you to review.</b><div class="row-actions">
+    ${taskButton("Approve", "review-approve", task, `data-submission="${task.submission}"`, "primary")}${taskButton("Request changes", "review-changes", task)}</div></div>`;
+}
+function checklistSection(task) {
+  if (!task.items) return "";
+  const mine = task.staff === state.data.actor.id && task.status !== "completed";
+  const rows = task.checklist.map(item => `<li><label><input type="checkbox" data-check="${item.id}" data-id="${task.id}" ${item.done ? "checked" : ""} ${mine ? "" : "disabled"}>
+    <span>${esc(item.title)}${item.changed_by ? `<small>${item.done ? "Ticked" : "Unticked"} by ${esc(item.changed_by)}, ${deadline(item.changed_at)}</small>` : ""}</span></label></li>`).join("");
+  return `<section><h3>Checklist · ${task.items_done} of ${task.items} done</h3><progress max="${task.items}" value="${task.items_done}" aria-label="Checklist progress"></progress>
+    <ol class="checklist">${rows}</ol></section>`;
+}
 async function taskDetails(id) {
-  const task = state.data.tasks.find(item => item.id === id);
-  if (!task) return;
-  const details = await api(`/api/task-history?id=${id}&details=1`);
-  const history = details.history.map(event => `<li>${badge(event.note ? "Progress update" : event.status)}
+  const task = await api(`/api/task?id=${id}`);
+  const open = task.status !== "completed", pending = task.review === "pending";
+  const history = task.history.map(event => `<li>${badge(historyLabels[event.kind] || (event.note ? "Progress update" : event.status))}
     <small>${esc(event.name)} · ${deadline(event.at)}</small>${event.note ? `<p class="help">${esc(event.note)}</p>` : ""}</li>`).join("");
-  const labels = { started: "Start task", paused: "Pause task", completed: "Mark complete" };
-  const actions = transitions[task.status].map(status => `<button type="button" class="button ${status === "completed" ? "primary" : ""}"
-    data-action="task-status" data-id="${id}" data-status="${status}">${labels[status]}</button>`).join("");
-  const stop = task.repeating && manager() ? `<button type="button" class="button" data-action="stop-repeat" data-id="${id}">Stop repeating</button>` : "";
-  const note = task.status === "completed" ? "" : `<form id="task-note" class="form-grid">
+  const labels = { started: "Start task", paused: "Pause task", completed: task.reviewer ? "Send for review" : "Mark complete" };
+  const actions = pending ? "" : transitions[task.status].map(status =>
+    taskButton(labels[status], "task-status", task, `data-status="${status}"`, status === "completed" ? "primary" : "")).join("");
+  const tools = manager() ? (open ? taskButton("Edit", "task-edit", task) : "") + (open && !pending ? taskButton("Reassign", "task-reassign", task) : "")
+    + taskButton("Save as template", "task-template", task) + (task.repeating ? taskButton("Stop repeating", "stop-repeat", task) : "") : "";
+  const note = open ? `<form id="task-note" class="form-grid">
     <input type="hidden" name="id" value="${id}"><label class="field">Progress update<textarea class="control" name="note" rows="2" required maxlength="500"></textarea></label>
-    <p class="dialog-error" hidden></p><div><button type="submit" class="button">Save update</button></div></form>`;
-  const repeat = task.repeating ? `<p class="help">Repeats ${esc(task.repeat)}. Next deadline ${deadline(task.next_due)}.</p>` : "";
-  openDialog(esc(task.title), `<div class="form-grid"><p class="help">Task #${id} · ${esc(task.assignee)} · ${deadline(task.due)}</p>
-    <p class="help">Active time · ${duration(details.worked_minutes)}</p>${repeat}
-    <h3>Status history</h3><ol class="history">${history}</ol>${note}<div class="dialog-actions">${stop}${actions}</div></div>`);
+    <p class="dialog-error" hidden></p><div><button type="submit" class="button">Save update</button></div></form>` : "";
+  const facts = [["Assigned to", esc(task.assignee)], ["Deadline", deadline(task.due)], ["Status", badge(task.status) + (task.priority === "normal" ? "" : badge(task.priority))],
+    ["Active time", duration(task.worked_minutes)],
+    task.project && ["Project", esc(projectLabel({ name: task.project_name, client: task.client }))], task.reviewer && ["Reviewer", esc(task.reviewer_name)],
+    task.repeating && ["Repeats", `${esc(task.repeat)}, next ${deadline(task.next_due)}`]].filter(Boolean);
+  openDialog(esc(task.title), `<div class="form-grid"><p class="help">Task #${id}</p>${reviewSection(task)}
+    <dl class="facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+    ${task.description ? `<p class="instructions">${esc(task.description)}</p>` : ""}${checklistSection(task)}
+    ${actions ? `<div class="dialog-actions">${actions}</div>` : ""}${note}
+    <details class="more" ${task.history.length < 7 ? "open" : ""}><summary>Status history · ${task.history.length}</summary><ol class="history">${history}</ol></details>
+    ${tools ? `<div class="task-manage">${tools}</div>` : ""}</div>`);
+  return task;
+}
+async function tickItem(box) {
+  const { id, check } = box.dataset;
+  box.disabled = true;
+  try {
+    await api("/api/task-check", { id: Number(id), item: Number(check), done: box.checked });
+  } catch (error) {
+    notify(error.message);
+  }
+  const { scrollTop } = modal;
+  await refresh();
+  if (!modal.open) return;
+  await taskDetails(Number(id));
+  modal.scrollTop = scrollTop;
+  modal.querySelector(`[data-check="${check}"]`)?.focus({ preventScroll: true });
 }
 async function refresh() { await reload(); render(); }
 
@@ -674,8 +977,23 @@ function readDocument(file) {
 
 
 const shiftActions = { "check-in": "check in", "check-out": "check out", "start-break": "start break", "end-break": "end break" };
+const number = value => value ? Number(value) : null;
+/** Turns a form's text into what the API expects, for forms with more than plain fields. */
+const formValues = {
+  "task-form": (values, form) => ({ ...values, template: undefined, project: number(values.project), reviewer: number(values.reviewer), checklist: readItems(form).map(item => item.title) }),
+  "task-edit-form": (values, form) => ({ ...values, id: Number(values.id), known: JSON.parse(values.known), project: number(values.project), reviewer: number(values.reviewer), checklist: readItems(form) }),
+  "reassign-form": values => ({ ...values, id: Number(values.id), from: Number(values.from) }),
+  "changes-form": values => ({ ...values, id: Number(values.id), submission: Number(values.submission), decision: "changes" }),
+  "project-form": values => ({ ...values, id: number(values.id) }),
+  "template-form": (values, form) => ({ ...values, id: number(values.id), checklist: readItems(form).map(item => item.title) }),
+  "notices-form": (values, form) => ({ ...values, morning_agenda: form.elements.morning_agenda.checked, remind_before: Number(values.remind_before),
+    escalate_after: Number(values.escalate_after), escalate_to: number(values.escalate_to), recipients: new FormData(form).getAll("recipients").map(Number) }),
+};
 const formActions = {
-  "task-form": ["/api/tasks", "Task assigned."], "reminder-form": ["/api/reminders", "Reminder scheduled."],
+  "task-form": ["/api/tasks", "Task assigned."], "task-edit-form": ["/api/task-edit", "Task updated."],
+  "reassign-form": ["/api/task-reassign", "Task reassigned."], "changes-form": ["/api/task-review", "Changes requested."],
+  "project-form": ["/api/projects", "Project saved."], "template-form": ["/api/templates", "Template saved."],
+  "notices-form": ["/api/notices", "Notices saved."], "reminder-form": ["/api/reminders", "Reminder scheduled."],
   "staff-form": ["/api/staff", "Team member added."],
   "leave-form": ["/api/attendance-leave", "Attendance classification saved."],
 };
@@ -687,6 +1005,43 @@ function closeMenu(restoreFocus = false) {
   const toggle = shell.querySelector(".mobile-menu");
   toggle.setAttribute("aria-expanded", "false");
   if (restoreFocus) toggle.focus();
+}
+
+const taskDialogs = { "task-edit": editTaskForm, "task-reassign": reassignForm, "review-changes": changesForm,
+  "task-template": task => templateForm({ name: task.title.slice(0, 80), title: task.title, description: task.description, priority: task.priority,
+    checklist: task.checklist.map(item => item.title) }) };
+const findProject = id => state.data.projects.find(project => project.id === id);
+const findTemplate = id => state.data.templates.find(template => template.id === id);
+const listDialogs = { "project-new": () => projectForm(), "project-edit": id => projectForm(findProject(id)), "project-archive": id => archiveDialog(findProject(id)),
+  "template-new": () => templateForm(), "template-edit": id => templateForm(findTemplate(id)), "template-use": id => taskForm(null, findTemplate(id)),
+  "template-delete": id => deleteTemplateDialog(findTemplate(id)) };
+
+function editItems(field, action) {
+  const row = field.closest(".item-row");
+  if (action === "item-up") row.previousElementSibling?.before(row);
+  else if (action === "item-down") row.nextElementSibling?.after(row);
+  else if (action === "item-remove") row.remove();
+  else return addItem(field.closest(".items").querySelector(".item-rows"));
+  if (action !== "item-remove") field.focus();
+}
+function addItem(list, after = list.lastElementChild) {
+  if (after) after.insertAdjacentHTML("afterend", itemRow());
+  else list.innerHTML = itemRow();
+  (after ? after.nextElementSibling : list.firstElementChild).querySelector("input").focus();
+}
+
+/** Save a change, then show the result: the updated task if one is open, otherwise the page behind the dialog. */
+async function change(path, data, message, task) {
+  try {
+    await api(path, data);
+    notify(message);
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    notify(error.message);
+  }
+  if (!task) modal.close();
+  await refresh();
+  if (task) await taskDetails(task);
 }
 
 document.addEventListener("click", async event => {
@@ -727,6 +1082,23 @@ document.addEventListener("click", async event => {
     else if (action === "upload-document") documentForm();
     else if (action === "close-dialog") modal.close();
     else if (action === "task-details") await taskDetails(Number(id));
+    else if (action === "export-tasks") {
+      const { filters } = taskView();
+      await downloadFile(`/api/tasks.csv?${new URLSearchParams(Object.entries(filters).filter(([, value]) => value))}`, "teamdesk-tasks.csv");
+    }
+    else if (taskDialogs[action]) taskDialogs[action](await api(`/api/task?id=${Number(id)}`));
+    else if (listDialogs[action]) listDialogs[action](Number(id));
+    else if (action.startsWith("item-")) editItems(field, action);
+    else if (action === "review-approve") {
+      field.disabled = true;
+      await change("/api/task-review", { id: Number(id), decision: "approve", submission: Number(field.dataset.submission) }, "Task approved.", Number(id));
+    }
+    else if (action === "project-archive-now" || action === "project-restore") {
+      field.disabled = true;
+      const archived = action === "project-archive-now";
+      await change("/api/project-archive", { id: Number(id), archived }, archived ? "Project archived." : "Project restored.");
+    }
+    else if (action === "template-delete-now") await change("/api/template-delete", { id: Number(id) }, "Template deleted.");
     else if (action === "prefill") {
       const input = document.querySelector("#chat-form input");
       input.value = text;
@@ -746,10 +1118,10 @@ document.addEventListener("click", async event => {
       notify(result.reply);
     } else if (action === "task-status") {
       field.disabled = true;
-      await api("/api/task-status", { id: Number(id), status });
+      const result = await api("/api/task-status", { id: Number(id), status });
       await refresh();
-      await taskDetails(Number(id));
-      notify("Task updated.");
+      const task = await taskDetails(Number(id));
+      notify(result.review ? `Sent to ${task.reviewer_name} for review.` : "Task updated.");
     } else if (action === "stop-repeat") {
       await api("/api/task-repeat-stop", { id: Number(id) });
       await refresh();
@@ -839,7 +1211,7 @@ document.addEventListener("submit", async event => {
     } else {
       const [endpoint, message] = formActions[form.id];
       if (values.staff) values.staff = Number(values.staff);
-      await api(endpoint, values);
+      await api(endpoint, formValues[form.id] ? formValues[form.id](values, form) : values);
       modal.close();
       await refresh();
       notify(message);
@@ -854,26 +1226,43 @@ document.addEventListener("submit", async event => {
   }
 });
 
-document.addEventListener("change", async event => {
-  if (event.target.id !== "actor-switch") return;
+document.addEventListener("change", event => {
+  const { target } = event;
+  if (target.id === "actor-switch") void switchActor(target);
+  else if (target.closest("#task-filters")) location.hash = taskLink(taskView().view, Object.fromEntries(new FormData(target.form)));
+  else if (target.dataset.check) void tickItem(target).catch(error => notify(error.message));
+  else if (target.id === "template-choice") {
+    const { staff, due, project, repeat } = target.form.elements;
+    const kept = { due: due.value, project: project.value, repeat: repeat.value };
+    taskForm(Number(staff.value), findTemplate(Number(target.value)));
+    for (const [name, value] of Object.entries(kept)) document.querySelector("#task-form").elements[name].value = value;
+  }
+});
+
+async function switchActor(choice) {
   const previous = state.actor;
-  state.actor = event.target.value;
-  event.target.disabled = true;
+  state.actor = choice.value;
+  choice.disabled = true;
   try {
     await reload();
     sessionStorage.setItem("teamdesk-actor", state.actor);
     await navigate();
   } catch (error) {
     state.actor = previous;
-    event.target.value = previous;
+    choice.value = previous;
     notify(error.message);
   } finally {
-    event.target.disabled = false;
+    choice.disabled = false;
   }
-});
+}
 
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") closeMenu(true);
+  if (event.key === "Enter" && !event.isComposing && event.target.closest(".item-row input")) {
+    event.preventDefault();
+    const row = event.target.closest(".item-row");
+    addItem(row.parentElement, row);
+  }
   // Enter sends with a keyboard; on a phone it stays a new line, as in WhatsApp.
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && wide.matches && event.target.closest("#message-form textarea")) {
     event.preventDefault();
