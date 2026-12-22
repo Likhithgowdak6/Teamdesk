@@ -37,7 +37,11 @@ ATTENDANCE_COLUMNS = [
     ("clock_out", "Check out"), ("worked_minutes", "Worked minutes"), ("status", "Status"), ("auto", "Auto-closed"),
 ]
 TASK_COLUMNS = [("id", "Task ID"), ("title", "Task"), ("assignee", "Assignee"),
-                ("due", "Due (IST)"), ("priority", "Priority"), ("status", "Status")]
+                ("due", "Due (IST)"), ("priority", "Priority"), ("status", "Status"),
+                # New columns go at the end so spreadsheets built on the first six keep working.
+                ("project_name", "Project"), ("client", "Client"), ("reviewer_name", "Reviewer"), ("review", "Review"),
+                ("items_done", "Checklist done"), ("items", "Checklist items")]
+REVIEW_LABELS = {"pending": "awaiting review", "changes": "changes requested", "approved": "approved"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -411,6 +415,8 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("details") == "1":
                 return {"history": history, "worked_minutes": app.task_minutes(history, at)}, None
             return history, None
+        if path == "/api/task":
+            return app.task_details(db, actor, query.get("id"), at), None
         start, end = app.date_range(query.get("from"), query.get("to"), at)
         if path == "/api/workspace":
             value = app.workspace(db, actor, at, start, end)
@@ -441,7 +447,8 @@ class Handler(BaseHTTPRequestHandler):
                        ("average_minutes", "Average worked minutes per shift")]
             return app.csv_text(app.attendance_totals(db, actor, start, end, at), columns), "attendance-summary.csv"
         if path == "/api/tasks.csv":
-            return app.csv_text(app.task_records(db, actor), TASK_COLUMNS), "tasks.csv"
+            tasks = app.filter_tasks(app.task_records(db, actor, at), actor, at, query)
+            return app.csv_text([task | {"review": REVIEW_LABELS.get(task["review"], "")} for task in tasks], TASK_COLUMNS), "tasks.csv"
         if path == "/api/ledger.csv":
             rows = app.ledger_entries(db, actor, start, end)
             columns = [("day", "Date"), ("direction", "Direction"), ("description", "Description"), ("rupees", "Amount INR")]
@@ -484,7 +491,25 @@ class Handler(BaseHTTPRequestHandler):
             status = data.get("status")
             if status not in ("assigned", "started", "paused", "completed"):
                 raise app.Problem("Unknown task status.")
-            app.change_task(db, actor, data.get("id"), status, at)
+            return {"ok": True, "review": app.change_task(db, actor, data.get("id"), status, at) == "review"}
+        elif path == "/api/task-edit":
+            app.edit_task(db, actor, data, at)
+        elif path == "/api/task-check":
+            app.check_item(db, actor, data.get("id"), data.get("item"), data.get("done"), at)
+        elif path == "/api/task-reassign":
+            app.reassign_task(db, actor, data.get("id"), data.get("staff"), at, data.get("from"))
+        elif path == "/api/task-review":
+            app.decide_review(db, actor, data.get("id"), data.get("decision"), at, data.get("note"), app.required_id(data.get("submission")))
+        elif path == "/api/projects":
+            return {"id": app.save_project(db, actor, data, at)}
+        elif path == "/api/project-archive":
+            app.archive_project(db, actor, data, at)
+        elif path == "/api/templates":
+            return {"id": app.save_template(db, actor, data, at)}
+        elif path == "/api/template-delete":
+            app.delete_template(db, actor, data.get("id"))
+        elif path == "/api/notices":
+            return app.save_notices(db, actor, data)
         elif path == "/api/reminders":
             return {"id": app.make_reminder(db, actor, data, at)}
         elif path == "/api/reminder-done":

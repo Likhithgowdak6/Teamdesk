@@ -8,13 +8,15 @@ import sqlite3
 import time
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from cryptography.fernet import Fernet
 
+import drafting
 import google_signin
 import openwa_gateway as openwa
 import production
@@ -25,7 +27,7 @@ import whatsapp
 import whatsapp_connect as connect
 
 
-class SaaSTest(unittest.TestCase):
+class Workspaces(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir=app.ROOT / "data")
         self.addCleanup(directory.cleanup)
@@ -56,6 +58,14 @@ class SaaSTest(unittest.TestCase):
         self.assertIn("Secure", headers["Set-Cookie"])
         return headers["Set-Cookie"].partition(";")[0]
 
+    def join(self, owner, staff, email):
+        """Sign a team member in through an invitation."""
+        invite, _ = self.http("/api/invite", {"staff": staff, "email": email}, owner)
+        _, headers = self.http("/api/accept", {"invite": invite["invite"], "password": "long-employee-password"})
+        return headers["Set-Cookie"].partition(";")[0]
+
+
+class SaaSTest(Workspaces):
     def test_company_boundaries_and_role_restriction(self):
         alpha, beta = self.create("alpha"), self.create("beta")
         self.http("/api/workspace", expected=401, extra={"HTTP_X_DEMO_ACTOR": "1"})
@@ -371,6 +381,571 @@ class SaaSTest(unittest.TestCase):
         with patch("billing.request", return_value=subscription | {"status":"canceled"}):
             webhook("customer.subscription.deleted", subscription)
         self.http("/api/tasks", {"title":"Blocked", "staff":1}, cookie, expected=402)
+
+
+OWNER, ASHA, RAVI, MEERA = 1, 2, 3, 4
+
+
+class TaskTest(Workspaces):
+    """Projects, checklists, reviews, notices and drafts on Tuesday 22 December 2026, 2:30 pm in India."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock(22, 14, 30)
+        self.enterContext(patch.object(app, "now", lambda: self.at))
+        self.enterContext(patch.object(whatsapp, "now", lambda: self.at))
+        self.owner = self.team("alpha")
+        with saas.registry() as db:
+            self.company = dict(db.execute("SELECT * FROM companies WHERE slug='alpha'").fetchone())
+
+    def clock(self, day, hour, minute=0):
+        self.at = datetime(2026, 12, day, hour, minute, tzinfo=app.ZONE)
+
+    def team(self, slug):
+        """A workspace whose WhatsApp messages queue but never leave the test."""
+        cookie = self.create(slug)
+        with saas.registry(True) as db:
+            db.execute("UPDATE companies SET provider='openwa',credentials=? WHERE slug=?", (
+                saas.cipher().encrypt(json.dumps({"session": "s", "key": "k", "webhook_secret": "w"}).encode()), slug))
+        for name, number, role in (("Asha Rao", "9222233333", "manager"), ("Ravi Kumar", "9333344444", "employee"),
+                                   ("Meera Patel", "9444455555", "employee")):
+            self.http("/api/staff", {"name": name, "phone": number, "role": role}, cookie)
+        return cookie
+
+    @contextmanager
+    def db(self, company=None):
+        with saas.workspace(company or self.company), app.transaction() as db:
+            yield db
+
+    def say(self, staff, text, sent=None, **options):
+        with self.db() as db:
+            return app.handle_chat(db, app.person(db, staff), text, self.at, "whatsapp", sent=sent, **options)
+
+    def task(self, **fields):
+        value, _ = self.http("/api/tasks", {"title": "Design the poster", "staff": RAVI} | fields, self.owner)
+        return value["id"]
+
+    def details(self, task, cookie=None):
+        return self.http(f"/api/task?id={task}", cookie=cookie or self.owner)[0]
+
+    def tick(self):
+        with self.db() as db:
+            app.tick(db, self.at)
+
+    def sent(self, staff, *kinds):
+        """What is waiting to go to someone on WhatsApp, oldest first."""
+        with self.db() as db:
+            return [row["body"] for row in db.execute("SELECT * FROM outbox WHERE staff=? AND status='pending' ORDER BY id", (staff,))
+                    if row["kind"] in kinds]
+
+    def notices(self, *agreed, **settings):
+        values = {"morning_agenda": False, "agenda_time": "09:00", "remind_before": 0, "escalate_after": 0, "escalate_to": None}
+        return self.http("/api/notices", values | settings | {"recipients": list(agreed)}, self.owner)[0]
+
+    def test_older_workspace_is_upgraded_in_place(self):
+        path = saas.workspace_path(self.company["id"])
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript((Path(__file__).parent / "fixtures" / "workspace-before-projects.sql").read_text(encoding="utf-8"))
+            tables = ("tasks", "task_history", "task_schedules", "staff", "chats", "outbox", "drafts", "attendance", "settings")
+            before = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+        for _ in range(3):  # The app and the worker each run this whenever they start.
+            saas.init()
+        with closing(sqlite3.connect(path)) as db:
+            for table, rows in before.items():
+                self.assertEqual([row[:len(rows[0])] for row in db.execute(f"SELECT * FROM {table}")], rows, table)
+            # The previous release writes these without naming columns, so their shape has to stay the same.
+            db.execute("INSERT OR REPLACE INTO drafts VALUES (1,'{}')")
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('organization','\"Sample\"')")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.clock(14, 16, 30)
+        content, _ = self.http("/api/tasks.csv", cookie=self.owner)
+        rows = [line.split(",") for line in content.decode("utf-8-sig").splitlines()]
+        self.assertEqual([row[:6] for row in rows], [
+            ["Task ID", "Task", "Assignee", "Due (IST)", "Priority", "Status"],
+            ["4", "Call the paper supplier", "Ravi", "2026-12-14T16:00:00+05:30", "low", "started"],
+            ["3", "'=Order printer ink", "Asha", "", "normal", "assigned"],
+            ["2", "Post the daily offer", "Ravi", "2026-12-15T11:00:00+05:30", "normal", "assigned"],
+            ["1", "Design the lobby poster", "Ravi", "2026-12-15T17:00:00+05:30", "high", "completed"]])
+        self.assertEqual([self.details(number)["worked_minutes"] for number in (1, 2, 3, 4)], [135, 0, 0, 90])
+        self.assertEqual((self.details(1)["project"], self.details(1)["review"], self.details(1)["checklist"]), (None, None, []))
+        self.tick()
+        with self.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], len(before["outbox"]))
+        self.clock(16, 9, 30)
+        self.tick()
+        self.tick()
+        repeated = self.details(5)
+        self.assertEqual((repeated["title"], repeated["due"], repeated["staff"]), ("Post the daily offer", "2026-12-16T11:00:00+05:30", 3))
+        self.http("/api/task?id=6", cookie=self.owner, expected=404)
+        self.assertEqual(self.http("/api/tasks", {"title": "Next", "staff": 3}, self.owner)[0]["id"], 6)
+
+    def test_workspaces_with_the_same_ids_stay_apart(self):
+        beta = self.team("beta")
+        for cookie, name in ((self.owner, "alpha"), (beta, "beta")):
+            self.assertEqual(self.http("/api/projects", {"name": f"{name} project"}, cookie)[0]["id"], 1)
+            self.assertEqual(self.http("/api/templates", {"name": f"{name} template", "title": "T"}, cookie)[0]["id"], 1)
+            self.assertEqual(self.http("/api/tasks", {"title": f"{name} task", "staff": RAVI, "project": 1, "reviewer": OWNER,
+                                                      "checklist": [f"{name} item"], "request": "same-token"}, cookie)[0]["id"], 1)
+        ravi = self.join(self.owner, RAVI, "ravi@example.com")
+        self.http("/api/task-check", {"id": 1, "item": 1, "done": True}, ravi)
+        self.http("/api/task-status", {"id": 1, "status": "completed"}, ravi)
+        self.http("/api/task-review", {"id": 1, "decision": "approve", "submission": self.details(1)["submission"]}, self.owner)
+        self.http("/api/projects", {"id": 1, "name": "renamed"}, self.owner)
+        self.http("/api/project-archive", {"id": 1, "archived": True}, self.owner)
+        self.http("/api/template-delete", {"id": 1}, self.owner)
+        other = self.details(1, beta)
+        self.assertEqual((other["title"], other["project_name"], other["status"], other["review"], other["items_done"], other["group"]),
+                         ("beta task", "beta project", "assigned", None, 0, None))
+        self.assertEqual(self.http("/api/workspace", cookie=beta)[0]["templates"][0]["name"], "beta template")
+        self.http("/api/task-review", {"id": 1, "decision": "approve", "submission": 1}, beta, expected=409)
+        self.assertEqual(self.http("/api/tasks.csv", cookie=beta)[0].count(b"alpha"), 0)
+
+    def test_projects_filters_and_counts_respect_visibility(self):
+        project = self.http("/api/projects", {"name": "Website", "client": "Acme"}, self.owner)[0]["id"]
+        self.http("/api/projects", {"name": "website", "client": "ACME"}, self.owner, expected=409)
+        late = self.task(title="Late", due="2026-12-22T14:30", project=project)
+        soon = self.task(title="Soon", due="2026-12-22T23:59", priority="high")
+        self.task(title="Tomorrow", due="2026-12-23T00:00", staff=MEERA, project=project)
+        self.task(title="Undated", staff=ASHA)
+        asha, ravi = self.join(self.owner, ASHA, "asha@example.com"), self.join(self.owner, RAVI, "ravi@example.com")
+
+        def titles(query, cookie=self.owner):
+            content, _ = self.http("/api/tasks.csv?" + query, cookie=cookie)
+            return [line.split(",")[1] for line in content.decode("utf-8-sig").splitlines()[1:]]
+
+        self.assertEqual(titles("due=overdue"), ["Late"])
+        self.assertEqual(titles("due=today"), ["Soon"])
+        self.assertEqual(titles("due=none"), ["Undated"])
+        self.assertEqual(titles("due=dates&due_from=2026-12-23&due_to=2026-12-23"), ["Tomorrow"])
+        self.assertEqual(titles(f"project={project}"), ["Tomorrow", "Late"])
+        self.assertEqual(titles("project=none&status=open&priority=high"), ["Soon"])
+        self.assertEqual(titles("assignee=me", asha), ["Undated"])
+        self.assertEqual(titles("", asha), titles(""))
+        self.assertEqual(titles("", ravi), ["Soon", "Late"])
+        self.assertEqual(titles(f"assignee={MEERA}", ravi), [])
+        for query in ("status=other", "due=soon", "project=x", "due=dates&due_from=22-12-2026"):
+            self.http("/api/tasks.csv?" + query, cookie=self.owner, expected=400)
+        state, _ = self.http("/api/workspace", cookie=ravi)
+        self.assertEqual({task["id"]: task["group"] for task in state["tasks"]}, {late: "overdue", soon: "today"})
+        self.assertEqual((state["projects"], state["templates"]), ([], []))
+        for path, data in (("/api/projects", {"name": "Mine"}), ("/api/project-archive", {"id": project, "archived": True}),
+                           ("/api/templates", {"name": "Mine", "title": "T"}), ("/api/template-delete", {"id": 1}),
+                           ("/api/task-edit", {"id": late, "title": "Mine"}), ("/api/task-reassign", {"id": late, "staff": MEERA}),
+                           ("/api/tasks", {"title": "Mine", "staff": RAVI}), ("/api/notices", {})):
+            self.http(path, data, ravi, expected=403)
+        self.http("/api/notices", {}, asha, expected=403)
+        self.http("/api/project-archive", {"id": project, "archived": True}, asha)
+        self.assertEqual(self.details(late)["project_name"], "Website")
+        self.http("/api/tasks", {"title": "New", "staff": RAVI, "project": project}, self.owner, expected=400)
+        self.http("/api/task-edit", {"id": soon, "project": project}, self.owner, expected=400)
+        self.http("/api/task-edit", {"id": late, "project": project, "title": "Later"}, self.owner)
+        self.assertEqual(len(self.details(late)["history"]), 2)
+
+    def test_checklist_belongs_to_the_assignee(self):
+        task = self.task(checklist=["Draft", "Proofread", "Print"])
+        ravi, meera = self.join(self.owner, RAVI, "ravi@example.com"), self.join(self.owner, MEERA, "meera@example.com")
+        draft, proof, printed = (item["id"] for item in self.details(task)["checklist"])
+        self.http("/api/task-check", {"id": task, "item": draft, "done": True}, self.owner, expected=403)
+        self.http("/api/task-check", {"id": task, "item": draft, "done": True}, meera, expected=404)
+        for _ in range(2):  # A repeated request changes nothing and isn't recorded twice.
+            self.http("/api/task-check", {"id": task, "item": draft, "done": True}, ravi)
+        value = self.details(task, ravi)
+        self.assertEqual((value["status"], value["items_done"], value["items"]), ("assigned", 1, 3))
+        self.assertEqual((value["checklist"][0]["changed_by"], value["checklist"][0]["changed_at"]), ("Ravi Kumar", app.stamp(self.at)))
+        self.assertEqual([row["note"] for row in value["history"] if row["kind"] == "checklist"], ["Ticked: Draft"])
+        rows = [{"id": printed, "title": "Print"}, {"id": draft, "title": "Draft copy"}, {"title": "Deliver"}]
+        self.http("/api/task-edit", {"id": task, "known": [draft, proof], "checklist": rows}, self.owner, expected=409)
+        self.http("/api/task-edit", {"id": task, "known": [draft, proof, printed], "checklist": rows}, self.owner)
+        self.assertEqual([(item["title"], item["done"]) for item in self.details(task)["checklist"]],
+                         [("Print", 0), ("Draft copy", 1), ("Deliver", 0)])
+        self.http("/api/task-check", {"id": task, "item": proof, "done": True}, ravi, expected=404)
+        self.assertIn("○ 1. Print", self.say(RAVI, f"task {task} checklist"))
+        self.assertIn("2 of 3 done", self.say(RAVI, f"Task {task} check 1"))
+        self.assertIn("1 of 3 done", self.say(RAVI, f"Task {task} uncheck 1"))
+        self.assertIn("Only the person assigned", self.say(ASHA, f"task {task} check 1"))
+        self.http("/api/task-status", {"id": task, "status": "completed"}, ravi)
+        self.assertEqual((self.details(task)["status"], self.details(task)["items_done"]), ("completed", 1))
+        self.http("/api/task-check", {"id": task, "item": printed, "done": True}, ravi, expected=409)
+
+    def test_templates_and_recurring_tasks_copy_their_checklist(self):
+        project = self.http("/api/projects", {"name": "Website"}, self.owner)[0]["id"]
+        template = {"name": "Handoff", "title": "Prepare handoff", "description": "Use the shared folder.", "priority": "high",
+                    "checklist": ["Export files", "Write summary"]}
+        number = self.http("/api/templates", template, self.owner)[0]["id"]
+        saved = self.http("/api/workspace", cookie=self.owner)[0]["templates"][0]
+        fields = {key: saved[key] for key in ("title", "description", "priority", "checklist")}
+        first = self.task(**fields, project=project, reviewer=OWNER, due="2026-12-22T18:00", repeat="daily")
+        second = self.task(**fields)
+        self.http("/api/templates", template | {"id": number, "title": "Changed", "checklist": []}, self.owner)
+        ravi = self.join(self.owner, RAVI, "ravi@example.com")
+        self.http("/api/task-check", {"id": first, "item": self.details(first)["checklist"][0]["id"], "done": True}, ravi)
+        self.assertEqual([(self.details(task)["title"], self.details(task)["items_done"], self.details(task)["items"])
+                          for task in (first, second)], [("Prepare handoff", 1, 2), ("Prepare handoff", 0, 2)])
+        self.clock(23, 9, 30)
+        self.tick()
+        copy = self.details(3)
+        self.assertEqual([copy[key] for key in ("title", "description", "priority", "project", "reviewer", "review", "status", "due")],
+                         ["Prepare handoff", "Use the shared folder.", "high", project, OWNER, None, "assigned", "2026-12-23T18:00:00+05:30"])
+        self.assertEqual([(item["title"], item["done"]) for item in copy["checklist"]], [("Export files", 0), ("Write summary", 0)])
+        self.assertFalse({item["id"] for item in copy["checklist"]} & {item["id"] for item in self.details(first)["checklist"]})
+        self.http("/api/project-archive", {"id": project, "archived": True}, self.owner)
+        self.clock(24, 9, 30)
+        self.tick()
+        self.assertEqual((self.details(4)["title"], self.details(4)["project"]), ("Prepare handoff", None))
+
+    def test_a_repeated_request_creates_one_task(self):
+        first = self.task(request="token-1")
+        self.assertEqual(self.task(request="token-1"), first)
+        self.assertNotEqual(self.task(request="token-2"), first)
+        self.assertEqual(len(self.sent(RAVI, "task")), 2)
+
+    def test_reassigning_moves_visibility_and_keeps_history(self):
+        task = self.task(due="2026-12-22T18:00", checklist=["Draft"])
+        ravi, meera = self.join(self.owner, RAVI, "ravi@example.com"), self.join(self.owner, MEERA, "meera@example.com")
+        self.http("/api/task-status", {"id": task, "status": "started"}, ravi)
+        self.clock(22, 15, 30)
+        self.http("/api/task-reassign", {"id": task, "staff": MEERA, "from": ASHA}, self.owner, expected=409)
+        self.http("/api/task-reassign", {"id": task, "staff": MEERA, "from": RAVI}, self.owner)
+        self.http("/api/task-reassign", {"id": task, "staff": MEERA, "from": RAVI}, self.owner, expected=409)
+        self.http(f"/api/task?id={task}", cookie=ravi, expected=404)
+        self.http("/api/task-status", {"id": task, "status": "completed"}, ravi, expected=404)
+        self.clock(22, 16, 30)
+        value = self.details(task, meera)
+        self.assertEqual((value["status"], value["worked_minutes"]), ("paused", 60))
+        self.assertEqual([(row["status"], row["kind"], row["note"]) for row in value["history"]], [
+            ("assigned", None, None), ("started", None, None), ("paused", None, None),
+            ("paused", "reassigned", "Ravi Kumar → Meera Patel")])
+        self.assertIn("gave you this task", self.sent(MEERA, "task")[0])
+        self.assertIn("moved from Ravi Kumar to Meera Patel", self.sent(RAVI, "task_update")[0])
+        self.http("/api/task-status", {"id": task, "status": "started"}, meera)
+        self.clock(22, 18, 1)
+        self.assertEqual(self.details(task)["worked_minutes"], 151)
+        self.tick()
+        self.assertEqual((len(self.sent(MEERA, "task_due")), self.sent(RAVI, "task_due")), (1, []))
+        self.http("/api/task-status", {"id": task, "status": "completed"}, meera)
+        self.http("/api/task-reassign", {"id": task, "staff": RAVI}, self.owner, expected=409)
+
+    def test_reassigning_on_whatsapp_asks_first(self):
+        self.http("/api/staff", {"name": "Ravi Shah", "phone": "9555566666"}, self.owner)
+        task = self.task(staff=MEERA)
+        self.assertIn("could be Ravi Kumar", self.say(ASHA, f"Reassign task {task} to Ravi"))
+        self.assertIn("I can’t find", self.say(ASHA, f"Reassign task {task} to Farhan"))
+        self.assertIn("access", self.say(MEERA, f"Reassign task {task} to Asha"))
+        self.assertIn("from Meera Patel to Ravi Shah?", self.say(ASHA, f"Reassign task {task} to Ravi Shah"))
+        self.assertEqual(self.details(task)["staff"], MEERA)
+        self.assertEqual(self.say(ASHA, "cancel"), "Nothing changed.")
+        self.assertIn("no task or ledger draft", self.say(ASHA, "confirm"))
+        self.say(ASHA, f"Reassign task {task} to Ravi Shah")
+        self.assertIn("reassigned to Ravi Shah", self.say(ASHA, "confirm"))
+        self.assertEqual(self.details(task)["assignee"], "Ravi Shah")
+        self.say(ASHA, f"move task {task} to Meera")
+        self.http("/api/task-reassign", {"id": task, "staff": RAVI}, self.owner)
+        self.assertIn("now belongs to Ravi Kumar", self.say(ASHA, "confirm"))
+        self.assertEqual(self.details(task)["staff"], RAVI)
+
+    def test_completion_review(self):
+        self.http("/api/tasks", {"title": "T", "staff": ASHA, "reviewer": ASHA}, self.owner, expected=400)
+        self.http("/api/tasks", {"title": "T", "staff": RAVI, "reviewer": MEERA}, self.owner, expected=400)
+        plain, task = self.task(title="Plain"), self.task(title="Poster", reviewer=ASHA)
+        asha, ravi = self.join(self.owner, ASHA, "asha@example.com"), self.join(self.owner, RAVI, "ravi@example.com")
+        self.assertFalse(self.http("/api/task-status", {"id": plain, "status": "completed"}, ravi)[0]["review"])
+        self.assertEqual((self.details(plain)["status"], self.details(plain)["review"]), ("completed", None))
+        decide = {"id": task, "decision": "approve", "submission": 1}
+        self.http("/api/task-review", decide, asha, expected=409)
+        self.http("/api/task-status", {"id": task, "status": "started"}, ravi)
+        self.clock(22, 15)
+        for _ in range(2):  # Tapping twice sends it once.
+            self.assertTrue(self.http("/api/task-status", {"id": task, "status": "completed"}, ravi)[0]["review"])
+        self.assertEqual(len(self.sent(ASHA, "task_review")), 1)
+        self.clock(22, 16)
+        value = self.details(task)
+        self.assertEqual((value["status"], value["review"], value["group"], value["worked_minutes"]), ("paused", "pending", "review", 30))
+        self.http("/api/task-status", {"id": task, "status": "started"}, ravi, expected=409)
+        self.http("/api/task-reassign", {"id": task, "staff": MEERA}, self.owner, expected=409)
+        first = value["submission"]
+        self.http("/api/task-review", {"id": task, "decision": "approve"}, asha, expected=400)
+        for cookie in (self.owner, ravi):
+            self.http("/api/task-review", decide | {"submission": first}, cookie, expected=403)
+        self.http("/api/task-review", {"id": task, "decision": "changes", "submission": first, "note": " "}, asha, expected=400)
+        self.http("/api/task-review", {"id": task, "decision": "changes", "submission": first, "note": "Use the new logo"}, asha)
+        self.assertEqual((self.details(task)["status"], self.details(task)["review"]), ("paused", "changes"))
+        self.assertIn("Use the new logo", self.sent(RAVI, "task_update")[-1])
+        self.http("/api/task-review", decide | {"submission": first}, asha, expected=409)
+        self.http("/api/task-status", {"id": task, "status": "completed"}, ravi)
+        self.http("/api/task-review", decide | {"submission": first}, asha, expected=409)
+        self.http("/api/task-review", decide | {"submission": self.details(task)["submission"]}, asha)
+        self.http("/api/task-review", decide | {"submission": first}, asha, expected=409)
+        value = self.details(task)
+        self.assertEqual((value["status"], value["review"], value["worked_minutes"]), ("completed", "approved", 30))
+        self.assertEqual([row["kind"] for row in value["history"]], [None, None, "submitted", "changes", "submitted", "approved"])
+        content, _ = self.http("/api/tasks.csv?status=completed", cookie=self.owner)
+        self.assertIn("Poster,Ravi Kumar,,normal,completed,,,Asha Rao,approved,0,0", content.decode())
+
+    def test_review_on_whatsapp(self):
+        task = self.task(reviewer=ASHA, checklist=["Draft"])
+        self.assertEqual(self.say(RAVI, f"task {task} done"), f"Task #{task} sent to Asha Rao for review.")
+        self.assertIn("Checklist: 0 of 1 done", self.sent(ASHA, "task_review")[0])
+        self.assertIn("Only Asha Rao can review", self.say(OWNER, f"Approve task {task}"))
+        self.assertIn("Only Asha Rao can review", self.say(RAVI, f"Approve task {task}"))
+        self.assertIn("not found", self.say(MEERA, f"Approve task {task}"))
+        self.assertIn("Say what to change", self.say(ASHA, f"Request changes on task {task}"))
+        self.assertEqual(self.say(ASHA, f"Request changes on task {task}: Attach the revised file"), f"Changes requested on task #{task}.")
+        self.assertIn("Attach the revised file", self.sent(RAVI, "task_update")[-1])
+        written = self.at  # An approval written now but delivered after the next submission was about the older version.
+        self.clock(22, 15)
+        self.say(RAVI, f"task {task} done")
+        self.assertIn("sent for review again", self.say(ASHA, f"Approve task {task}", sent=written))
+        self.assertIn("approved and completed", self.say(ASHA, f"Approve task {task}", sent=self.at))
+        self.assertIn("already approved", self.say(ASHA, f"Approve task {task}", sent=self.at))
+        self.assertIn("doesn’t need a review", self.say(ASHA, f"Approve task {self.task()}"))
+
+    def test_agendas(self):
+        self.assertIn("You have no open tasks.", self.say(RAVI, "My agenda"))
+        self.task(title="Undated")
+        self.assertIn("You have 1 other open task.", self.say(RAVI, "my agenda"))
+        self.task(title="Overdue one", due="2026-12-21T18:00")
+        self.task(title="Tonight", due="2026-12-22T23:59")
+        self.task(title="After midnight", due="2026-12-23T00:00")
+        self.task(title="Meera’s", staff=MEERA, due="2026-12-22T17:00", reviewer=ASHA)
+        waiting = self.task(title="Waiting", staff=MEERA, due="2026-12-21T10:00", reviewer=ASHA)
+        self.say(MEERA, f"task {waiting} done")
+        mine = self.say(RAVI, "My agenda")
+        self.assertIn("Overdue (1)\n#2 Overdue one", mine)
+        self.assertIn("Due today (1)\n#3 Tonight · 11:59 PM", mine)
+        self.assertNotRegex(mine, "Meera|After midnight|Undated")
+        self.assertIn("For you to review (1)\n#6 Waiting · from Meera Patel", self.say(ASHA, "my agenda"))
+        team = self.say(ASHA, "Team agenda")
+        for line in ("Overdue (1)", "Due today (2)", "Awaiting review (1)\n#6 Waiting · Meera Patel · with Asha Rao"):
+            self.assertIn(line, team)
+        self.assertIn("access", self.say(RAVI, "Team agenda"))
+        self.clock(23, 0, 0)  # Midnight in India, still the previous evening in UTC.
+        self.assertIn("Overdue (3)", self.say(RAVI, "agenda"))
+        self.assertIn("Daily team summary · 23 Dec", self.say(OWNER, "Daily summary"))
+
+    def test_optional_notices_are_off_until_people_agree(self):
+        self.task(due="2026-12-22T15:00", reviewer=ASHA)
+        for day, hour, minute in ((22, 14, 45), (23, 9, 0), (24, 12, 0)):
+            self.clock(day, hour, minute)
+            self.tick()
+        self.assertEqual([self.sent(staff, "agenda", "task_soon", "task_overdue") for staff in (OWNER, ASHA, RAVI, MEERA)], [[]] * 4)
+        self.http("/api/notices", {"morning_agenda": True, "agenda_time": "25:00"}, self.owner, expected=400)
+        with self.assertRaisesRegex(AssertionError, "400"):
+            self.notices(escalate_after=4)
+        with self.assertRaisesRegex(AssertionError, "400"):
+            self.notices(RAVI, escalate_after=4, escalate_to=RAVI)
+        self.notices(morning_agenda=True, remind_before=60)  # On, but nobody has agreed.
+        self.clock(26, 9, 0)
+        self.tick()
+        self.assertEqual(self.sent(RAVI, "agenda"), [])
+
+    def test_morning_agenda_is_sent_once(self):
+        self.notices(RAVI, MEERA, ASHA, morning_agenda=True, agenda_time="08:30")
+        self.task(due="2026-12-23T17:00")
+        self.task(due="2026-12-27T17:00", title="Sunday")
+        self.task(staff=MEERA, due="2026-12-23T17:00")
+        self.http("/api/attendance-leave", {"staff": MEERA, "day": "2026-12-23", "kind": "leave"}, self.owner)
+        for hour, minute, expected in ((8, 29, 0), (8, 30, 1), (8, 30, 1), (9, 10, 1)):
+            self.clock(23, hour, minute)
+            saas.init()  # The worker restarts.
+            self.tick()
+            self.assertEqual(len(self.sent(RAVI, "agenda")), expected)
+        self.assertEqual((self.sent(MEERA, "agenda"), self.sent(ASHA, "agenda"), self.sent(OWNER, "agenda")), ([], [], []))
+        self.clock(24, 13, 0)  # The worker was down all morning.
+        self.tick()
+        self.clock(27, 8, 30)  # Sunday is a day off.
+        self.tick()
+        self.assertEqual(len(self.sent(RAVI, "agenda")), 1)
+
+    def test_deadline_reminders_follow_the_task(self):
+        self.notices(RAVI, MEERA, remind_before=60)
+        task = self.task(due="2026-12-22T17:00")
+        self.task(title="Given at the last minute", due="2026-12-22T15:00")
+        self.tick()
+        self.assertEqual(self.sent(RAVI, "task_soon"), [])
+        self.clock(22, 16, 0)
+        for _ in range(3):
+            saas.init()
+            self.tick()
+        self.assertEqual(len(self.sent(RAVI, "task_soon")), 1)
+        self.assertEqual(len(self.sent(RAVI, "task_due")), 1)  # Only for the task due at 3 pm.
+        self.http("/api/task-edit", {"id": task, "due": "2026-12-22T20:00"}, self.owner)
+        self.assertEqual(self.sent(RAVI, "task_soon"), [])  # The unsent reminder named the old deadline.
+        self.clock(22, 17, 0)
+        self.tick()
+        self.assertEqual(len(self.sent(RAVI, "task_due")), 1)
+        self.http("/api/task-reassign", {"id": task, "staff": MEERA}, self.owner)
+        self.clock(22, 19, 0)
+        self.tick()
+        self.assertEqual((len(self.sent(MEERA, "task_soon")), self.sent(RAVI, "task_soon")), (1, []))
+        self.clock(22, 20, 0)
+        self.tick()
+        self.tick()
+        self.assertEqual((len(self.sent(MEERA, "task_due")), len(self.sent(RAVI, "task_due"))), (1, 1))
+        for due in ("2026-12-22T21:00", "2026-12-22T20:00"):  # Moved, then put back to a deadline already announced.
+            self.http("/api/task-edit", {"id": task, "due": due}, self.owner)
+            self.tick()
+        self.assertEqual(self.sent(MEERA, "task_due"), [])
+
+    def test_overdue_alerts_reach_the_right_manager_once(self):
+        self.notices(OWNER, ASHA, escalate_after=1, escalate_to=OWNER)
+        reviewed = self.task(title="Reviewed", due="2026-12-22T15:00", reviewer=ASHA)
+        plain = self.task(title="Plain", due="2026-12-22T15:00")
+        done = self.task(title="Done", due="2026-12-22T15:00")
+        self.say(RAVI, f"task {done} done")
+        self.clock(22, 15, 59)
+        self.tick()
+        self.assertEqual(self.sent(OWNER, "task_overdue"), [])
+        self.clock(22, 16, 0)
+        for _ in range(3):
+            saas.init()
+            self.tick()
+        self.assertEqual([len(self.sent(staff, "task_overdue")) for staff in (OWNER, ASHA, RAVI)], [1, 1, 0])
+        self.assertIn(f"#{plain} Plain", self.sent(OWNER, "task_overdue")[0])
+        self.assertNotIn("Done", self.sent(OWNER, "task_overdue")[0])
+        self.assertIn(f"#{reviewed} Reviewed", self.sent(ASHA, "task_overdue")[0])
+        self.http("/api/task-edit", {"id": reviewed, "reviewer": OWNER}, self.owner)
+        self.tick()
+        self.assertEqual([len(self.sent(staff, "task_overdue")) for staff in (OWNER, ASHA)], [2, 1])
+        self.http("/api/task-edit", {"id": plain, "due": "2026-12-22T20:00"}, self.owner)
+        self.clock(22, 22, 0)  # After hours, so it waits for the next working morning.
+        self.tick()
+        self.assertEqual(len(self.sent(OWNER, "task_overdue")), 2)
+        self.clock(23, 9, 30)
+        self.tick()
+        self.assertEqual(len(self.sent(OWNER, "task_overdue")), 3)
+
+    def test_stopping_updates(self):
+        self.notices(RAVI, morning_agenda=True)
+        self.task()
+        self.assertIn("updates are off", self.say(RAVI, "Stop updates"))
+        self.assertEqual(self.sent(RAVI, "task"), [])
+        self.task(title="Another")
+        self.assertEqual(self.sent(RAVI, "task"), [])
+        self.assertIn("Another", self.say(RAVI, "My tasks"))
+        self.http("/api/notices", {"morning_agenda": True, "agenda_time": "09:00", "remind_before": 0, "escalate_after": 0,
+                                   "escalate_to": None, "recipients": [RAVI]}, self.owner, expected=409)
+        self.assertIn("updates are on", self.say(RAVI, "start updates"))
+        self.task(title="Third")
+        self.assertEqual(len(self.sent(RAVI, "task")), 1)
+
+    def test_drafts_in_english_hindi_and_kannada(self):
+        self.http("/api/staff", {"name": "Ravi Shah", "phone": "9555566666"}, self.owner)
+        five = "2026-12-23T17:00:00+05:30"
+        for message, title in (
+            ("Assign Meera to send the report by tomorrow at 5 pm", "send the report"),
+            ("hey can you please ask Meera to send the report tomorrow 5 pm", "send the report"),
+            ("I need Meera to send the report by 5 pm tomorrow", "send the report"),
+            ("Meera should send the report by tomorrow at 5 pm.", "send the report"),
+            ("मीरा को कल शाम 5 बजे तक रिपोर्ट भेजने के लिए कहो", "रिपोर्ट भेजने"),
+            ("Meera ko kal shaam 5 baje tak report bhejne ko bolo", "report bhejne"),
+            ("ಮೀರಾಗೆ ನಾಳೆ ಸಂಜೆ 5 ಗಂಟೆಗೆ ವರದಿ ಕಳುಹಿಸಲು ಹೇಳಿ", "ವರದಿ ಕಳುಹಿಸಲು"),
+            ("Meera ge naale sanje 5 gantege report kaluhisalu heli", "report kaluhisalu"),
+        ):
+            with self.subTest(message):
+                reply = self.say(ASHA, message)
+                self.assertIn("Task draft for Meera Patel", reply)
+                with self.db() as db:
+                    draft = json.loads(db.execute("SELECT data FROM drafts WHERE staff=?", (ASHA,)).fetchone()[0])
+                    self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+                self.assertEqual((draft["title"], draft["staff"], draft["due"], draft["ask"]), (title, MEERA, five, []))
+        self.assertIn("command", self.say(RAVI, "Ask Meera to send the report").lower() + " command")
+        with self.db() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM drafts WHERE staff=?", (RAVI,)).fetchone())
+        self.assertIn("assigned", self.say(ASHA, "ಹೌದು"))
+        self.assertEqual((self.details(1)["title"], self.details(1)["due"]), ("report kaluhisalu", five))
+
+    def test_unclear_drafts_ask_instead_of_guessing(self):
+        self.http("/api/staff", {"name": "Ravi Shah", "phone": "9555566666"}, self.owner)
+        for client in ("Acme", "Birla"):
+            self.http("/api/projects", {"name": "Website", "client": client}, self.owner)
+        reply = self.say(ASHA, "Ask Ravi to fix the header by Friday or Saturday for the website project")
+        self.assertIn("Who do you mean by “Ravi”?", reply)
+        self.assertIn("Who do you mean", self.say(ASHA, "confirm"))
+        self.assertIn("deadline", self.say(ASHA, "2"))
+        self.assertIn("Which project", self.say(ASHA, "tomorrow at 4 pm"))
+        self.assertIn("Project: Website · Birla", self.say(ASHA, "2"))
+        self.assertIn("assigned", self.say(ASHA, "confirm"))
+        value = self.details(1)
+        self.assertEqual((value["assignee"], value["client"], value["due"]), ("Ravi Shah", "Birla", "2026-12-23T16:00:00+05:30"))
+        self.assertIn("already passed", self.say(ASHA, "Ask Meera to call the bank by 2 pm today"))
+        self.assertEqual(self.say(ASHA, "cancel"), "Task draft cancelled.")
+        self.assertIn("I can’t find", self.say(ASHA, "Assign Farhan to call the bank"))
+        self.say(ASHA, "Ask Meera to call the bank by 3 pm today")
+        self.clock(22, 15, 1)  # The deadline passes before the draft is confirmed.
+        self.assertIn("already passed", self.say(ASHA, "confirm"))
+        self.assertIn("Task draft", self.say(ASHA, "no deadline"))
+        self.assertIn("assigned", self.say(ASHA, "yes"))
+        self.say(ASHA, "Ask Meera to update the banner for the Acme project")
+        self.http("/api/project-archive", {"id": 1, "archived": True}, self.owner)
+        self.assertIn("is archived", self.say(ASHA, "confirm"))
+        with self.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 2)
+
+    def receive(self, staff, body, kind="text"):
+        with self.db() as db:
+            db.execute("INSERT INTO inbound(id,staff,kind,body,at,provider,connection_id) VALUES (?,?,?,?,?,'openwa',?)",
+                       (os.urandom(8).hex(), staff, kind, body, app.stamp(self.at), app.connection_id()))
+        with saas.workspace(self.company):
+            whatsapp.process_incoming()
+        return self.sent(staff, "reply")[-1]
+
+    def test_voice_notes_become_drafts(self):
+        note = json.dumps({"data": "UklGRg==", "mimetype": "audio/ogg; codecs=opus"})
+        self.assertIn("Voice notes aren't set up here yet. Send your command as text", self.receive(ASHA, note, "openwa_audio"))
+        self.enterContext(patch.object(whatsapp, "TRANSCRIBE_KEY", "test-key"))
+        transcript = "मीरा को कल शाम 5 बजे तक रिपोर्ट भेजने के लिए कहो"
+        with patch.object(whatsapp, "request", return_value=json.dumps({"text": transcript}).encode()) as provider, \
+                self.assertNoLogs(level="INFO"):
+            reply = self.receive(ASHA, note, "openwa_audio")
+            self.assertEqual(provider.call_count, 1)
+        self.assertIn(f"Heard: “{transcript}”\nTask draft for Meera Patel", reply)
+        with patch.object(whatsapp, "request", side_effect=OSError("offline")):
+            self.assertIn("I couldn't read that voice note. Send your command as text", self.receive(ASHA, note, "openwa_audio"))
+            self.assertIn("“Task 5 done”", self.receive(RAVI, note, "openwa_audio"))
+        with self.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+            self.assertEqual({row["body"] for row in db.execute("SELECT body FROM inbound")}, {""})
+        self.assertIn("assigned", self.say(ASHA, "confirm"))
+
+    def test_optional_parser_only_fills_checked_fields(self):
+        message = "the stock numbers need sorting, Meera is best for it"
+        fields = {"confident": True, "title": "Sort the stock numbers", "member": "Meera", "due": "2026-12-23 17:00",
+                  "priority": "high", "project": ""}
+
+        def answer(**changes):
+            text = json.dumps(fields | changes)
+            return json.dumps({"status": "completed", "output": [{"content": [{"type": "output_text", "text": text}]}]}).encode()
+
+        with patch.object(whatsapp, "request", return_value=answer()) as provider:
+            self.assertIn("My tasks", self.receive(ASHA, message))  # Off unless it is configured.
+            provider.assert_not_called()
+            self.enterContext(patch.multiple(whatsapp, TRANSCRIBE_KEY="test-key", AI_TASKS=True))
+            self.receive(RAVI, message)
+            self.receive(ASHA, "Assign Meera to call the bank")
+            provider.assert_not_called()
+            reply = self.receive(ASHA, message)
+            self.assertIn("Task draft for Meera Patel\nSort the stock numbers\nDue 23 Dec, 05:00 PM IST\nPriority high", reply)
+            payload = provider.call_args.args[2].decode()
+            self.assertNotRegex(payload, "Patel|Ravi|9194444")
+        for changes in ({"confident": False}, {"due": "soon"}, {"title": ""}, {"priority": "critical"}, {"member": 5}, {"title": "x" * 151}):
+            with self.subTest(changes), patch.object(whatsapp, "request", return_value=answer(**changes)):
+                self.assertIn("My tasks", self.receive(ASHA, message))
+        with patch.object(whatsapp, "request", return_value=answer(member="Farhan")):
+            self.assertIn("I can’t find “Farhan”", self.receive(ASHA, message))
+        with patch.object(whatsapp, "request", side_effect=OSError("offline")), self.assertLogs(level="INFO") as logs:
+            self.assertIn("My tasks", self.receive(ASHA, message))
+        self.assertNotIn("stock", "".join(logs.output))
+        with self.db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+
+    def test_names_match_across_scripts(self):
+        people = [{"id": 1, "name": "Rahul Sharma", "phone": "919000000001"}, {"id": 2, "name": "Meera Patel", "phone": "919000000002"},
+                  {"id": 3, "name": "Rahul Verma", "phone": "919000000003"}]
+        for spoken, expected in (("Meera", [2]), ("meera ji", [2]), ("मीरा", [2]), ("ಮೀರಾ", [2]), ("राहुल", [1, 3]), ("Rahul Verma", [3]),
+                                 ("ರಾಹುಲ್ ವರ್ಮಾ", [3]), ("Rahul 0001", [1]), ("Farhan", []), ("", [])):
+            self.assertEqual([member["id"] for member in drafting.match(people, spoken)], expected, spoken)
 
 
 if __name__ == "__main__":
