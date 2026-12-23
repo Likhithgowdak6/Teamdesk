@@ -3,7 +3,8 @@
 const app = document.querySelector("#app");
 const modal = document.querySelector("#modal");
 const toast = document.querySelector("#toast");
-const state = { data: null, page: "dashboard", actor: sessionStorage.getItem("teamdesk-actor") || "1", demoStaff: [], conversations: [], messages: [], chatWith: null, from: "", to: "" };
+const state = { data: null, page: "dashboard", actor: sessionStorage.getItem("teamdesk-actor") || "1", demoStaff: [], conversations: [], messages: [], chatWith: null, from: "", to: "",
+  updateTab: "work", allUpdates: false };
 const paths = {
   dashboard: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
   attendance: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
@@ -29,6 +30,9 @@ const paths = {
   send: '<path d="m3 4 18 8-18 8 3-8zM6 12h15"/>',
   pause: '<path d="M9 5v14m6-14v14"/>',
   more: '<path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3"/>',
+  visit: '<path d="M12 21s7-6 7-11a7 7 0 0 0-14 0c0 5 7 11 7 11z"/><circle cx="12" cy="10" r="2.6"/>',
+  phone: '<path d="M6 3h3l2 5-2.5 1.5a12 12 0 0 0 6 6L16 13l5 2v3a3 3 0 0 1-3 3A15 15 0 0 1 3 6a3 3 0 0 1 3-3z"/>',
+  alert: '<path d="M12 4 2.8 20h18.4zM12 10v4.5m0 2.8v.1"/>',
 };
 const pages = {
   dashboard: "Overview", attendance: "Attendance", tasks: "Tasks", projects: "Projects", reminders: "Reminders",
@@ -66,6 +70,8 @@ function manager() { return state.data.actor.role !== "employee"; }
 function owner() { return state.data.actor.role === "owner"; }
 function day(value, format = shortDay) { return format.format(new Date(`${value}T12:00:00+05:30`)); }
 function time(value) { return value ? timeFormat.format(new Date(value)) : "—"; }
+/** A time on its own for today, with its date otherwise. */
+function moment(value) { return value.startsWith(state.data.today) ? time(value) : deadline(value); }
 function deadline(value) { return value ? `${shortDay.format(new Date(value))}, ${time(value)}` : "No deadline"; }
 function duration(minutes) { return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`; }
 
@@ -159,14 +165,20 @@ function overview() {
   });
   const activeTasks = byUrgency(tasks.filter(task => task.status !== "completed")).slice(0, 4);
   const taskList = activeTasks.length ? taskRows(activeTasks) : empty("You’re all caught up on tasks.");
+  const visitsToday = todaysVisits().filter(visit => visit.stage !== "cancelled");
+  const finished = visitsToday.filter(visit => ["finished", "leaving", "back", "home"].includes(visit.stage)).length;
+  const intro = visitsToday.length ? `${plural(visitsToday.length, "client visit")} today, ${finished} finished. Here’s how the day is going.`
+    : "Here’s today’s attendance and what’s still on the task board.";
   const upcoming = reminders.filter(item => !item.done).slice(0, 3);
   const reminderList = upcoming.length ? `<ul class="list">${upcoming.map(item => `<li><span class="metric-icon amber">${icon("reminders")}</span>
     <div><b>${esc(item.title)}</b><small>${deadline(item.due)}</small></div></li>`).join("")}</ul>` : empty("No reminders are scheduled.");
   return `<section class="hero"><div><span class="date-chip">${icon("calendar")}${day(today, dayFormat)} · IST</span>
-    <h1>Welcome, ${esc(actor.name.split(/\s+/)[0])}</h1><p>Here’s today’s attendance and what’s still on the task board.</p>
-    ${manager() ? button("Assign a task", "new-task", "plus") : link("Open my tasks", "tasks")}</div>
+    <h1>Welcome, ${esc(actor.name.split(/\s+/)[0])}</h1><p>${intro}</p>
+    <div class="actions">${manager() ? button("Plan a visit", "new-visit", "visit") + button("Assign a task", "new-task", "plus") : link("Open my tasks", "tasks")}</div></div>
     <div class="hero-summary"><span class="label">${manager() ? "Workspace attendance" : "My attendance"}</span>
     <strong>${todayRecords.length} of ${staff.length} checked in</strong>${dayArc(settings.start, settings.end)}</div></section>
+    ${manager() ? `${attentionPanel()}<div class="dashboard-grid today">${visitsPanel()}${updatesPanel()}</div>`
+      : state.data.visits.length ? `<div class="activity-section">${visitsPanel()}</div>` : ""}
     <section class="metrics" aria-label="Daily metrics">${metric("Working now", checkedIn, "attendance", "green")}${metric("On break", onBreak, "pause", "amber")}
     ${metric("Open tasks", tasks.length - completed, "tasks", "")}${metric("Completed tasks", completed, "reports", "blue")}</section>
     <div class="dashboard-grid">${panel(manager() ? "Team attendance" : "Today’s attendance", table(["Team member", "Status", "Check-in", "Worked"], people), link("Attendance", "attendance"))}
@@ -175,6 +187,78 @@ function overview() {
       state.data.activity.map(item => [esc(item.name), esc(item.detail), deadline(item.at)]), "No activity yet."))}</div>`;
 }
 
+function todaysVisits() { return state.data.visits.filter(visit => visit.due.slice(0, 10) <= state.data.today); }
+const visitMarks = [["reached", "Reached"], ["working", "Started"], ["finished", "Finished"], ["leaving", "Left"], ["back", "Back"]];
+/** When each part of a visit happened. After a break the first start stays; after more work the earlier finish goes. */
+function visitTrack(visit) {
+  const times = {};
+  let last = "Back";
+  for (const { step, at } of visit.steps) {
+    if (step === "reassigned") for (const name of Object.keys(times)) delete times[name];
+    else if (step === "home") [times.back, last] = [at, "Home"];
+    else if (step === "working") { times.working ||= at; delete times.finished; }
+    else times[step] = at;
+  }
+  if (!times.reached && !times.working) return "";
+  return `<ol class="track">${visitMarks.map(([name, label]) => `<li class="${times[name] ? "done" : ""}"><b>${times[name] ? time(times[name]) : "–"}</b>
+    <small>${name === "back" ? last : label}</small></li>`).join("")}</ol>`;
+}
+/** The server writes times as WhatsApp messages do; here they match the rest of the page. */
+function visitDetail(visit) { return esc(visit.detail || "").replace(/(\d) (AM|PM)\b/g, (_, digit, half) => `${digit} ${half.toLowerCase()}`); }
+function visitBadge(visit) { return `<span class="badge ${visit.tone}">${esc(visit.label)}</span>`; }
+function visitRow(visit) {
+  return `<li class="visit"><div class="visit-head"><div><button type="button" class="visit-open" data-action="task-details" data-id="${visit.id}">${esc(visit.title)}</button>
+    <small>${manager() ? `${esc(visit.assignee)} · ` : ""}${moment(visit.due)}</small></div>${visitBadge(visit)}</div>
+    ${visit.detail ? `<p class="visit-detail">${visitDetail(visit)}</p>` : ""}${visitTrack(visit)}</li>`;
+}
+function visitsPanel() {
+  const today = todaysVisits(), later = state.data.visits.filter(visit => visit.open && !today.includes(visit));
+  const none = manager() ? "No client visits today. Plan one and Teamdesk asks the person at that time whether they’ve reached." : "You have no client visits today.";
+  const more = later.length ? `<h3 class="list-title">Coming up</h3><ul class="visit-list">${later.slice(0, 5).map(visitRow).join("")}</ul>
+    ${later.length > 5 ? `<p class="empty">${later.length - 5} more on the <a href="#tasks">task board</a></p>` : ""}` : "";
+  return panel(manager() ? "Client visits today" : "My client visits", (today.length ? `<ul class="visit-list">${today.map(visitRow).join("")}</ul>` : empty(none)) + more,
+    manager() ? button("Plan a visit", "new-visit", "plus") : "");
+}
+
+function callLink(staff, style = "") {
+  const member = state.data.staff.find(person => person.id === staff);
+  return member?.phone ? `<a class="button ${style}" href="tel:+${esc(String(member.phone).replace(/\D/g, ""))}">${icon("phone")}Call</a>` : "";
+}
+/** Only what someone should act on: silence, delays, stopped work and problems people wrote about. */
+function attentionPanel() {
+  const urgent = ["bad", "warn"];
+  const visits = todaysVisits().filter(visit => urgent.includes(visit.tone)).sort((a, b) => urgent.indexOf(a.tone) - urgent.indexOf(b.tone)).map(visit => `<li><span class="metric-icon ${visit.tone === "bad" ? "red" : "amber"}">${icon("visit")}</span>
+    <div><b>${esc(visit.assignee)}: ${esc(visit.label.toLowerCase())}</b><small>${esc(visit.title)} · ${moment(visit.due)}${visit.detail ? ` · ${visitDetail(visit)}` : ""}</small></div>
+    <span class="row-actions">${callLink(visit.staff)}<button type="button" class="button" data-action="task-details" data-id="${visit.id}">Open</button></span></li>`);
+  const problems = state.data.updates.work.filter(update => update.problem).map(update => `<li><span class="metric-icon amber">${icon("alert")}</span>
+    <div><b>${esc(update.summary || update.body)}</b><small>${esc(update.name)} · ${moment(update.at)}${update.title ? ` · ${esc(update.title)}` : ""}</small></div>
+    <span class="row-actions">${callLink(update.staff)}<button type="button" class="button" data-action="update-handled" data-id="${update.id}">Handled</button></span></li>`);
+  const rows = [...visits, ...problems];
+  return rows.length ? `<div class="activity-section">${panel("Needs your attention", `<ul class="list">${rows.join("")}</ul>`, `<span class="count">${rows.length}</span>`)}</div>` : "";
+}
+
+const updateTabs = { work: ["Work updates", "No work updates yet. What your team writes about work on WhatsApp appears here."],
+  waiting: ["Not sorted", "Nothing to sort. Messages that might be about work wait here until someone decides."],
+  other: ["Personal", "No personal messages. Greetings and small talk stay here, out of the work updates."] };
+function updateRow(update, tab) {
+  const sort = (label, value) => `<button type="button" class="button" data-action="update-sort" data-id="${update.id}" data-sort="${value}">${label}</button>`;
+  const actions = { work: update.source === "task" ? "" : sort("Not work", "chat"), waiting: sort("Work update", "work") + sort("Personal", "chat"), other: sort("Work update", "work") }[tab];
+  return `<li class="update"><div><p>${esc(update.summary || update.body)}</p>
+    <small>${esc(update.name)} · ${moment(update.at)}${update.task ? ` · <button type="button" class="text-link" data-action="task-details" data-id="${update.task}">${esc(update.title)}</button>` : ""}</small>
+    ${update.summary ? `<details data-key="said-${update.id}"><summary>Their message</summary><p>${esc(update.body)}</p></details>` : ""}</div>
+    ${actions ? `<span class="row-actions">${actions}</span>` : ""}</li>`;
+}
+function updatesPanel() {
+  const { updates, ai } = state.data, tab = state.updateTab, rows = updates[tab];
+  const tabs = Object.entries(updateTabs).map(([id, [label]]) => `<button type="button" data-action="update-tab" data-id="${id}" ${id === tab ? 'aria-current="true"' : ""}>${label}${
+    id === "waiting" && updates.waiting.length ? ` <span class="count">${updates.waiting.length}</span>` : ""}</button>`).join("");
+  const shown = state.allUpdates ? rows : rows.slice(0, 6);
+  const more = rows.length > shown.length ? `<p class="more-line">${button(`Show ${rows.length - shown.length} more`, "all-updates", null, "quiet")}</p>` : "";
+  const caption = !ai ? "" : ai.trouble ? `${esc(ai.trouble)} <a href="#settings/ai">Open AI settings</a>` : ai.saved ? `Sorted and shortened by ${esc(ai.provider)}.`
+    : 'Your team sorts these with a tap. <a href="#settings/ai">Add an AI key</a> to sort and shorten them automatically.';
+  return panel("Messages from your team", `<div class="segmented" role="group" aria-label="Show">${tabs}</div>
+    ${rows.length ? `<ul class="updates">${shown.map(update => updateRow(update, tab)).join("")}</ul>${more}` : empty(updateTabs[tab][1])}`, "", caption);
+}
 
 function exportButton(name, label = "Export CSV") { return button(label, `download-${name}`, "download"); }
 
@@ -243,7 +327,7 @@ function byUrgency(tasks) {
 }
 
 function taskMarks(task) {
-  return (reviewLabels[task.review] ? badge(reviewLabels[task.review]) : "")
+  return (task.stage ? '<span class="badge visit-tag">Visit</span>' : "") + (reviewLabels[task.review] ? badge(reviewLabels[task.review]) : "")
     + (task.group === "overdue" ? badge("Overdue") : "")
     + (task.items ? `<span class="badge progress">${task.items_done} of ${task.items} done</span>` : "");
 }
@@ -251,14 +335,14 @@ function taskRows(tasks) {
   return `<ul class="task-list">${tasks.map(task => `<li><button type="button" class="task-row" data-action="task-details" data-id="${task.id}">
     <span><b>${esc(task.title)}</b><small>#${task.id} · ${esc(task.assignee)}${task.project_name ? ` · ${esc(task.project_name)}` : ""}</small></span>
     <span class="task-due">${deadline(task.due)}</span>
-    <span class="task-marks">${taskMarks(task)}${task.priority === "normal" ? "" : badge(task.priority)}${badge(task.status)}</span></button></li>`).join("")}</ul>`;
+    <span class="task-marks">${taskMarks(task)}${task.priority === "normal" ? "" : badge(task.priority)}${badge(task.stage_label || task.status)}</span></button></li>`).join("")}</ul>`;
 }
 function taskBoard(tasks) {
   return `<div class="board">${statuses.map(status => {
     const lane = tasks.filter(item => item.status === status);
     const cards = lane.map(task => `<button type="button" class="task-card" data-action="task-details" data-id="${task.id}">
       <small>#${task.id} · ${esc(task.assignee)}</small><strong>${esc(task.title)}</strong>
-      <span class="task-marks">${badge(task.priority)}${taskMarks(task)}</span>
+      <span class="task-marks">${task.stage ? badge(task.stage_label) : badge(task.priority)}${taskMarks(task)}</span>
       <small class="task-meta">${deadline(task.due)}${task.project_name ? `<br>${esc(task.project_name)}` : ""}</small></button>`).join("");
     return `<section class="lane"><h2>${status}<span>${lane.length}</span></h2>${cards}</section>`;
   }).join("")}</div>`;
@@ -428,7 +512,7 @@ function ownChatPage() {
 
 function inboxPage() {
   const intro = "Chat with your team. Messages from anyone outside the Team directory aren’t shown.";
-  const heading = header("WhatsApp", intro, state.data.demo ? link("Try commands", "chat/me") : "");
+  const heading = header("WhatsApp", intro, state.data.demo ? link("Try commands", "chat/me") : state.data.ai ? link(state.data.ai.saved ? "AI assistant" : "Add an AI key", "settings/ai") : "");
   if (!state.conversations.length) {
     return heading + panel("Team inbox", empty("Add a team member to start a conversation."),
       button("Add team member", "new-member", "plus", "primary"));
@@ -491,8 +575,9 @@ function liveGuide() {
   const groups = [
     ["Attendance", ["In", "Out", "Break", "End break"]],
     ["Tasks", ["My agenda", "My tasks", "Task 12 start", "Task 12 pause", "Task 12 done", "Done", "Task 12", "Task 12 checklist", "Task 12 check 1", "Task 12 update"]],
+    ["Client visits", ["My visits", "Visit 14", "Visit 14 on the way", "Visit 14 late 30", "Visit 14 reached", "Visit 14 start", "Visit 14 finished", "Visit 14 leaving", "Visit 14 back"]],
     ["Reminders", ["Remind me to call the client at 10 tomorrow", "Reminder 3 done", "Reminder 3 in 1 hour"]],
-    ["Managers", ["Ask Rahul to send the stock report by 5 tomorrow", "Reassign task 12 to Rahul", "Approve task 12",
+    ["Managers", ["Ask Rahul to send the stock report by 5 tomorrow", "Ask Rahul to visit Lakeview Hall at 9 pm today", "Team visits", "Reassign task 12 to Rahul", "Approve task 12",
       "Request changes on task 12: Attach the revised file", "Team agenda", "Team tasks", "Task report this week", "Daily summary", "Team attendance this month"]],
     ["Anyone", ["Menu", "Stop updates", "Start updates"]],
   ];
@@ -584,7 +669,26 @@ function settingsPage() {
   return header("Settings", "Configure working hours, WhatsApp messages, and holidays.")
     + `<div class="split">${panel("Work schedule", form)}<div class="stack">
     ${panel("WhatsApp connection", `<div class="panel-body form-grid"><p class="help">${connection}</p>${providerControl}</div>`)}
-    ${panel("Optional WhatsApp notices", noticesForm())}</div></div>`;
+    ${aiPanel()}${panel("Optional WhatsApp notices", noticesForm())}</div></div>`;
+}
+
+function aiPanel() {
+  const { ai } = state.data;
+  if (!ai) return "";
+  const form = `<form id="ai-form" class="form-grid"><label class="field">API key<input class="control" type="password" name="key" autocomplete="off"
+      spellcheck="false" maxlength="600" placeholder="Paste the whole key" required></label>
+    ${select("Provider", "provider", [["", "Detect it from the key"], ...ai.providers.map(item => [item.id, item.name])], "")}
+    <p class="error" role="alert" hidden></p><div><button type="submit" class="button primary">Check and save key</button></div></form>`;
+  const use = `<ul class="plain-list"><li>Puts work updates on your dashboard in one short line, and keeps greetings and personal chat out</li>
+    <li>Understands tasks and visits you ask for in your own words</li><li>Reads voice notes, if the provider can</li></ul>`;
+  const shared = `<p class="help">What people write in their own words, and the titles of their open tasks, go to the company whose key you add. It charges you for use.
+    Teamdesk sends at most 1,000 requests a day and never shows the key again.</p>`;
+  const body = ai.saved ? `<p class="status-line"><span class="dot ${ai.trouble ? "" : "green"}"></span>${esc(ai.provider)} · key ending ${esc(ai.ending)}</p>
+    ${ai.trouble ? `<p class="notice" role="alert">${esc(ai.trouble)}</p>` : ""}
+    <p class="help">Model: ${esc(ai.model)}. ${ai.voice ? "It also reads voice notes." : "This provider can’t read voice notes. OpenAI, Grok, Groq, Gemini and Mistral can."}</p>${use}
+    <details class="more"><summary>Use a different key</summary>${form}</details><div>${button("Remove key", "ai-remove", "close")}</div>${shared}`
+    : `<p class="help">Paste a key from ChatGPT, Claude, Grok, Gemini or another provider in the list. With a key, Teamdesk:</p>${use}${form}${shared}`;
+  return `<div id="ai">${panel("AI assistant", `<div class="panel-body form-grid">${body}</div>`)}</div>`;
 }
 
 function noticesForm() {
@@ -716,6 +820,7 @@ async function navigate() {
   render();
   if (state.page === "settings") void updateProviderStatus();
   if (state.page !== "tasks" || previous !== "tasks") window.scrollTo(0, 0);
+  if (location.hash === "#settings/ai") document.querySelector("#ai")?.scrollIntoView();
 }
 
 function openDialog(title, body) {
@@ -767,23 +872,41 @@ function taskForm(assignee, template) {
     <details class="more" ${template ? "open" : ""}><summary>Instructions, checklist and review</summary><div class="form-grid">
     ${instructionsField(template?.description)}${checklistEditor(template?.checklist.map(title => ({ title })))}${fields.reviewer}</div></details>`, "Assign task");
 }
+function visitForm(assignee) {
+  const people = [["", "Choose a team member"], ...state.data.staff.map(member => [member.id, member.name])];
+  const fields = sharedTaskFields();
+  const clients = [...new Set(state.data.projects.map(project => project.client).filter(Boolean))];
+  formDialog("Plan a client visit", "visit-form", `<input type="hidden" name="request" value="${requestId()}">
+    <label class="field">Client or place<input class="control" name="title" maxlength="150" list="visit-clients" autofocus required></label>
+    <datalist id="visit-clients">${clients.map(client => `<option value="${esc(client)}"></option>`).join("")}</datalist>
+    ${select("Who is going", "staff", people, assignee || "", "required")}
+    <label class="field">When they should reach (IST)<input class="control" name="due" type="datetime-local" min="${esc(state.data.now.slice(0, 16))}" required></label>
+    ${placeField()}
+    <label class="field">What to do there (optional)<textarea class="control" name="description" rows="2" maxlength="2000"></textarea></label>
+    <details class="more"><summary>Repeat, project and review</summary><div class="form-grid">
+    <div class="two-fields">${select("Repeat", "repeat", [["", "Never"], ["daily", "Daily"], ["weekly", "Weekly"], ["monthly", "Monthly"]], "")}${fields.project}</div>${fields.reviewer}</div></details>
+    <p class="help">They get this on WhatsApp now. At that time Teamdesk asks whether they’ve reached, and asks again if there’s no answer.</p>`, "Plan visit");
+}
+function placeField(value) {
+  return `<label class="field">Address or map link (optional)<input class="control" name="place" maxlength="500" value="${esc(value)}"></label>`;
+}
 /** Sent with a new task, so tapping twice or retrying on a poor connection can't create it twice. */
 function requestId() { return Array.from(crypto.getRandomValues(new Uint32Array(4)), part => part.toString(36)).join("-"); }
 
 function editTaskForm(task) {
   const fields = sharedTaskFields(task);
   const repeats = task.repeating ? '<p class="help">Future repeats copy these details. Their schedule stays the same.</p>' : "";
-  formDialog(`Edit task #${task.id}`, "task-edit-form", `<input type="hidden" name="id" value="${task.id}">
+  formDialog(`Edit ${task.stage ? "visit" : "task"} #${task.id}`, "task-edit-form", `<input type="hidden" name="id" value="${task.id}">
     <input type="hidden" name="known" value="${esc(JSON.stringify(task.checklist.map(item => item.id)))}">
-    <label class="field">Task name<input class="control" name="title" maxlength="150" value="${esc(task.title)}" required></label>
-    <div class="two-fields">${fields.due}${priorityField(task.priority)}</div>${fields.project}
+    <label class="field">${task.stage ? "Client or place" : "Task name"}<input class="control" name="title" maxlength="150" value="${esc(task.title)}" required></label>
+    <div class="two-fields">${task.stage ? fields.due.replace("Due (IST)", "When they should reach (IST)") : fields.due}${priorityField(task.priority)}</div>${task.stage ? placeField(task.place) : ""}${fields.project}
     ${instructionsField(task.description)}${checklistEditor(task.checklist)}${fields.reviewer}${repeats}`, "Save changes");
 }
 function reassignForm(task) {
   const people = state.data.staff.filter(member => member.id !== task.staff && member.id !== task.reviewer).map(member => [member.id, member.name]);
   const notes = [`${esc(task.assignee)}’s recorded time and updates stay on the task.`, task.status === "started" ? "The timer stops until the new person starts." : "",
     task.repeating ? "Future repeats go to the new person too." : ""];
-  formDialog(`Reassign task #${task.id}`, "reassign-form", `<input type="hidden" name="id" value="${task.id}"><input type="hidden" name="from" value="${task.staff}">
+  formDialog(task.stage ? `Give visit #${task.id} to someone else` : `Reassign task #${task.id}`, "reassign-form", `<input type="hidden" name="id" value="${task.id}"><input type="hidden" name="from" value="${task.staff}">
     <p class="help">${esc(task.title)}</p>${select("Give it to", "staff", [["", "Choose a team member"], ...people], "", "required")}
     <p class="help">${notes.filter(Boolean).join(" ")}</p>`, "Reassign");
 }
@@ -914,8 +1037,43 @@ function checklistSection(task) {
   return `<section><h3>Checklist · ${task.items_done} of ${task.items} done</h3><progress max="${task.items}" value="${task.items_done}" aria-label="Checklist progress"></progress>
     <ol class="checklist">${rows}</ol></section>`;
 }
+function placeLink(place) {
+  return /^https:\/\/\S+$/.test(place) ? `<a href="${esc(place)}" target="_blank" rel="noopener noreferrer">Open map</a>` : esc(place);
+}
+function visitDialog(task) {
+  const { visit } = task, mine = visit.staff === state.data.actor.id;
+  const steps = visit.steps.map(item => `<li class="${item.step === "update" ? "minor" : ""}"><b>${esc(item.label)}</b>
+    <small>${deadline(item.at)}${item.by ? ` · recorded by ${esc(item.by)}` : ""}</small>${item.note ? `<p class="help">${esc(item.note)}</p>` : ""}</li>`).join("");
+  const facts = [["Who", esc(visit.assignee)], ["Planned for", deadline(visit.due)], ["Now", visitBadge(visit) + (visit.detail ? ` <span class="fact-note">${visitDetail(visit)}</span>` : "")],
+    task.worked_minutes && ["Time worked", duration(task.worked_minutes)], visit.place && ["Address", placeLink(visit.place)],
+    task.project && ["Project", esc(projectLabel({ name: task.project_name, client: task.client }))], task.reviewer && ["Reviewer", esc(task.reviewer_name)],
+    task.repeating && ["Repeats", `${esc(task.repeat)}, next ${deadline(task.next_due)}`]].filter(Boolean);
+  const record = visit.next.length ? `<details class="more" ${mine ? "open" : ""}><summary>${mine ? "Record what happened" : `Record a step for ${esc(visit.assignee.split(/\s+/)[0])}`}</summary>
+    <form id="visit-step" class="form-grid"><input type="hidden" name="id" value="${task.id}">
+    ${select("Step", "step", visit.next.map(item => [item.step, item.label]), "")}
+    <label class="field">When (IST) <small>Leave empty for right now</small><input class="control" name="time" type="datetime-local" max="${esc(state.data.now.slice(0, 16))}"></label>
+    <label class="field">Reason or note (optional)<input class="control" name="note" maxlength="500"></label>
+    <p class="dialog-error" hidden></p><div><button type="submit" class="button primary">Save step</button></div></form></details>` : "";
+  const note = visit.open ? `<form id="task-note" class="form-grid"><input type="hidden" name="id" value="${task.id}">
+    <label class="field">Add an update<textarea class="control" name="note" rows="2" required maxlength="500"></textarea></label>
+    <p class="dialog-error" hidden></p><div><button type="submit" class="button">Save update</button></div></form>` : "";
+  const editable = visit.open && task.status !== "completed" && task.review !== "pending";
+  const tools = manager() ? (editable ? taskButton("Edit", "task-edit", task) + taskButton("Give to someone else", "task-reassign", task) : "")
+    + (visit.cancellable ? taskButton("Cancel visit", "visit-cancel", task) : "") + (task.repeating ? taskButton("Stop repeating", "stop-repeat", task) : "") : "";
+  openDialog(esc(visit.title), `<div class="form-grid"><div class="visit-line"><p class="help">Visit #${task.id}</p>${manager() && !mine && visit.open ? callLink(visit.staff) : ""}</div>${reviewSection(task)}
+    <dl class="facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+    ${task.description ? `<p class="instructions">${esc(task.description)}</p>` : ""}${checklistSection(task)}
+    <section><h3 class="dialog-heading">What happened</h3>${steps ? `<ol class="history">${steps}</ol>` : `<p class="help">Nothing yet. Each step they tap on WhatsApp appears here with its time.</p>`}</section>
+    ${record}${note}${tools ? `<div class="task-manage">${tools}</div>` : ""}</div>`);
+  return task;
+}
+function cancelVisitDialog(task) {
+  openDialog(`Cancel ${esc(task.title)}?`, `<div class="form-grid"><p class="help">${esc(task.assignee)} gets a WhatsApp message that they don’t need to go.${task.repeating ? " Later repeats of this visit stay planned." : ""}</p>
+    <div class="dialog-actions">${button("Keep visit", "close-dialog")}${taskButton("Cancel visit", "visit-cancel-now", task, "", "primary")}</div></div>`);
+}
 async function taskDetails(id) {
   const task = await api(`/api/task?id=${id}`);
+  if (task.visit) return visitDialog(task);
   const open = task.status !== "completed", pending = task.review === "pending";
   const history = task.history.map(event => `<li>${badge(historyLabels[event.kind] || (event.note ? "Progress update" : event.status))}
     <small>${esc(event.name)} · ${deadline(event.at)}</small>${event.note ? `<p class="help">${esc(event.note)}</p>` : ""}</li>`).join("");
@@ -985,6 +1143,7 @@ const number = value => value ? Number(value) : null;
 /** Turns a form's text into what the API expects, for forms with more than plain fields. */
 const formValues = {
   "task-form": (values, form) => ({ ...values, template: undefined, project: number(values.project), reviewer: number(values.reviewer), checklist: readItems(form).map(item => item.title) }),
+  "visit-form": values => ({ ...values, visit: true, project: number(values.project), reviewer: number(values.reviewer) }),
   "task-edit-form": (values, form) => ({ ...values, id: Number(values.id), known: JSON.parse(values.known), project: number(values.project), reviewer: number(values.reviewer), checklist: readItems(form) }),
   "reassign-form": values => ({ ...values, id: Number(values.id), from: Number(values.from) }),
   "changes-form": values => ({ ...values, id: Number(values.id), submission: Number(values.submission), decision: "changes" }),
@@ -994,7 +1153,8 @@ const formValues = {
     escalate_after: Number(values.escalate_after), escalate_to: number(values.escalate_to), recipients: new FormData(form).getAll("recipients").map(Number) }),
 };
 const formActions = {
-  "task-form": ["/api/tasks", "Task assigned."], "task-edit-form": ["/api/task-edit", "Task updated."],
+  "visit-form": ["/api/tasks", "Visit planned."],
+  "task-form": ["/api/tasks", "Task assigned."], "task-edit-form": ["/api/task-edit", "Changes saved."],
   "reassign-form": ["/api/task-reassign", "Task reassigned."], "changes-form": ["/api/task-review", "Changes requested."],
   "project-form": ["/api/projects", "Project saved."], "template-form": ["/api/templates", "Template saved."],
   "notices-form": ["/api/notices", "Notices saved."], "reminder-form": ["/api/reminders", "Reminder scheduled."],
@@ -1011,7 +1171,7 @@ function closeMenu(restoreFocus = false) {
   if (restoreFocus) toggle.focus();
 }
 
-const taskDialogs = { "task-edit": editTaskForm, "task-reassign": reassignForm, "review-changes": changesForm,
+const taskDialogs = { "visit-cancel": cancelVisitDialog, "task-edit": editTaskForm, "task-reassign": reassignForm, "review-changes": changesForm,
   "task-template": task => templateForm({ name: task.title.slice(0, 80), title: task.title, description: task.description, priority: task.priority,
     checklist: task.checklist.map(item => item.title) }) };
 const findProject = id => state.data.projects.find(project => project.id === id);
@@ -1060,6 +1220,31 @@ document.addEventListener("click", async event => {
       const open = app.querySelector(".shell").classList.toggle("menu-open");
       field.setAttribute("aria-expanded", String(open));
     } else if (action === "new-task") taskForm(Number(id));
+    else if (action === "new-visit") visitForm(Number(id));
+    else if (action === "update-tab" || action === "all-updates") {
+      if (id) Object.assign(state, { updateTab: id, allUpdates: false });
+      else state.allUpdates = true;
+      paintOverview();
+    }
+    else if (action === "update-sort" || action === "update-handled") {
+      field.disabled = true;
+      const result = await api(`/api/${action}`, { id: Number(id), sort: field.dataset.sort });
+      await reload();
+      paintOverview();
+      notify(result.reply || "Marked as handled.");
+    }
+    else if (action === "visit-cancel-now") await change("/api/visit-cancel", { id: Number(id) }, "Visit cancelled.");
+    else if (action === "ai-remove") {
+      openDialog("Remove the AI key?", `<div class="form-grid"><p class="help">Your team goes back to sorting their own messages with a tap, and voice notes stop being read. You can add a key again at any time.</p>
+        <div class="dialog-actions">${button("Keep key", "close-dialog")}${button("Remove key", "ai-remove-now", null, "primary")}</div></div>`);
+    }
+    else if (action === "ai-remove-now") {
+      field.disabled = true;
+      state.data.ai = await api("/api/ai-key", { remove: true });
+      modal.close();
+      render();
+      notify("AI key removed.");
+    }
     else if (action.startsWith("auth-")) {
       if (location.hash.startsWith("#google-")) history.replaceState(null, "", "/");
       state.authMode = action.slice(5);
@@ -1196,6 +1381,19 @@ document.addEventListener("submit", async event => {
       await api("/api/settings", values);
       await refresh();
       notify("Work schedule saved.");
+    } else if (formId === "ai-form") {
+      const label = submit.textContent;
+      submit.textContent = "Checking the key…";
+      try { state.data.ai = await api("/api/ai-key", values); } finally { submit.textContent = label; }
+      render();
+      void updateProviderStatus();
+      document.querySelector("#ai")?.scrollIntoView({ block: "nearest" });
+      notify(`${state.data.ai.provider} is connected.`);
+    } else if (formId === "visit-step") {
+      await api("/api/visit-step", { ...values, id: Number(values.id) });
+      await refresh();
+      await taskDetails(Number(values.id));
+      notify("Step saved.");
     } else if (formId === "task-note") {
       await api("/api/task-note", { id: Number(values.id), note: values.note });
       await taskDetails(Number(values.id));
@@ -1331,11 +1529,33 @@ async function updateInbox() {
   paintInbox();
 }
 
+/** Redraw the overview when something changed, keeping the reader's place in it. */
+function paintOverview() {
+  const content = document.querySelector(".content"), html = overview();
+  if (state.page !== "dashboard" || !content || painted.get(content) === html) return;
+  const opened = [...content.querySelectorAll("details[open][data-key]")].map(item => item.dataset.key);
+  const { action, id } = content.contains(document.activeElement) ? document.activeElement.dataset : {};
+  content.innerHTML = html;
+  painted.set(content, html);
+  for (const key of opened) content.querySelector(`[data-key="${key}"]`)?.setAttribute("open", "");
+  if (action) content.querySelector(`[data-action="${action}"]${id ? `[data-id="${id}"]` : ""}`)?.focus({ preventScroll: true });
+}
+let checkedAt = 0;
+async function updateOverview() {
+  if (state.page !== "dashboard" || Date.now() - checkedAt < 20000) return;
+  checkedAt = Date.now();
+  const actor = state.data.actor.id, data = await api(`/api/workspace?${rangeQuery()}`);
+  if (state.page !== "dashboard" || modal.open || state.data?.actor.id !== actor || data.actor.id !== actor) return;
+  state.data = data;
+  paintOverview();
+}
+
 async function updateChat() {
   if (state.page === "settings") void updateProviderStatus();
   if (document.hidden || !state.data || modal.open) return;
   try {
     if (manager()) await updateInbox();
+    await updateOverview();
     const messages = document.querySelector("#messages");
     if (!messages?.dataset.latest) return;
     const data = await api(`/api/workspace?${rangeQuery()}`);
@@ -1381,5 +1601,9 @@ async function start() {
 }
 
 start();
+document.addEventListener("visibilitychange", () => {
+  checkedAt = 0;
+  if (!document.hidden && state.data) void updateChat();
+});
 window.setInterval(() => { setSky(); if (state.data) void updateChat(); }, 5000);
 

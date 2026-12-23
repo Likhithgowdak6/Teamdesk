@@ -126,6 +126,26 @@ For optional AI bookkeeping, set `TEAMDESK_AI_BOOKKEEPING=1` and `OPENAI_API_KEY
 - **Review** is chosen per task by naming an owner or manager. When the work is marked done, its timer stops and it waits for that person. Approving completes it. Requesting changes needs a note and sends it back. The status values stay the same, and the review state is shown and exported separately.
 - **Reassigning** an open task keeps its history and the time already recorded. If the timer was running, it pauses until the new person starts.
 
+## Client visits
+
+A client visit is a task with a place and a time to be there. Plan one with **Plan a visit** on the overview, or in WhatsApp, for example `Ask Rahul to visit Sharma Residence at 9 pm`. A request to go somewhere becomes a visit by itself, and asks for a time if there isn't one.
+
+- The person assigned taps each step: on the way, reached, start work, stopped midway, work finished, leaving, back. Every step is stored with the time it was tapped. Typing `Reached` or `Work started` does the same when only one visit fits.
+- Half an hour before the visit they get a reminder. At the visit time Teamdesk asks “Have you reached the client location?”, and asks again after 10, 30 and 60 minutes.
+- Until they answer, the visit is shown as **Not replied**. After the second question, whoever planned the visit is told, along with owners who agreed to optional notices. If the question couldn't be sent, the visit says **Not delivered** instead.
+- `Running late` moves the question to the new time. `Stopped midway` and `Can’t go` ask for the reason and pass it on.
+- Managers can record a step for someone who forgot, change the time or address, and cancel a visit nobody has reached yet.
+
+`My visits` and `Team visits` list what is planned. Visits also appear in the daily summary.
+
+## Work updates and the AI key
+
+The overview shows messages from the team that are about work, and keeps personal chat apart. Greetings are filed as personal without asking anyone. For other messages the person is asked **Is this a work update for your manager?** and taps an answer.
+
+In a hosted workspace the owner can instead save an API key under **Settings → AI assistant**. Teamdesk recognises keys from Anthropic, OpenAI, Google Gemini, xAI, Groq, OpenRouter, DeepSeek, Mistral and Together AI, checks the key with a sample message, and picks a small model that the account offers. A key it doesn't recognise is only sent to the provider the owner chooses. The provider then sorts and summarises messages, reads task requests that the rules can't, and writes down voice notes if it can. It never records a visit step without a tap.
+
+The key is encrypted with `TEAMDESK_SECRET_KEY` and only its last four characters are shown. If the provider fails, messages are kept, the person is asked as above, and the message is sorted later. Each workspace can make up to 1,000 AI requests a day.
+
 ## Optional WhatsApp notices
 
 The owner chooses these under **Settings → Optional WhatsApp notices**. All of them start off, and each goes only to people ticked there as having agreed.
@@ -148,11 +168,11 @@ Commands are read by fixed rules on your own server. Task requests can also be i
 
 Every request becomes a draft. If a name, deadline or project is unclear, Teamdesk asks before it offers `confirm`, and checks the draft again when it is confirmed. A voice note goes through the same steps once it is transcribed, and the reply starts with what was heard.
 
-For requests the rules can't read, set `TEAMDESK_AI_TASKS=1` together with `OPENAI_API_KEY`. Teamdesk then sends that one message and the current time to OpenAI, without the team list, and accepts only a title, name, deadline, priority and project, which it checks like typed ones. It is off by default. `OPENAI_TASK_MODEL` defaults to `gpt-4.1-mini`.
+For requests the rules can't read, set `TEAMDESK_AI_TASKS=1` together with `OPENAI_API_KEY`. Teamdesk then sends that one message and the current time to OpenAI, without the team list, and accepts only a title, name, deadline, priority and project, which it checks like typed ones. It is off by default. `OPENAI_TASK_MODEL` defaults to `gpt-6-luna`.
 
 ## Tests
 
-    python -m unittest -v test_saas
+    python -m unittest -v test_saas test_visits
 
 The tests need the packages in `requirements-production.txt`. They run offline, with WhatsApp, transcription and AI replies replaced by samples.
 

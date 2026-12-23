@@ -31,7 +31,7 @@ services:
       OPENWA_WEBHOOK_SECRET: "${OPENWA_WEBHOOK_SECRET:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       TEAMDESK_AI_BOOKKEEPING: "${TEAMDESK_AI_BOOKKEEPING:-0}"
-      OPENAI_BOOKKEEPING_MODEL: "${OPENAI_BOOKKEEPING_MODEL:-gpt-4.1-mini}"
+      OPENAI_BOOKKEEPING_MODEL: "${OPENAI_BOOKKEEPING_MODEL:-gpt-6-luna}"
     volumes:
       - .:/app:ro
       - teamdesk-data:/teamdesk-data

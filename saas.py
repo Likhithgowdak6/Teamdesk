@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS billing(
 CREATE TABLE IF NOT EXISTS operations(
     key TEXT PRIMARY KEY, updated INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_keys(
+    company TEXT PRIMARY KEY REFERENCES companies(id), secret BLOB NOT NULL, trouble TEXT
+);
 CREATE TABLE IF NOT EXISTS whatsapp_onboarding(
     company TEXT PRIMARY KEY REFERENCES companies(id), provider TEXT NOT NULL,
     state TEXT NOT NULL, payload BLOB NOT NULL, expires INTEGER NOT NULL

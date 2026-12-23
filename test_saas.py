@@ -389,8 +389,8 @@ class SaaSTest(Workspaces):
 OWNER, ASHA, RAVI, MEERA = 1, 2, 3, 4
 
 
-class TaskTest(Workspaces):
-    """Projects, checklists, reviews, notices and drafts on Tuesday 22 December 2026, 2:30 pm in India."""
+class TeamWorkspace(Workspaces):
+    """An owner, a manager and two employees on Tuesday 22 December 2026, 2:30 pm in India."""
 
     def setUp(self):
         super().setUp()
@@ -444,6 +444,50 @@ class TaskTest(Workspaces):
     def notices(self, *agreed, **settings):
         values = {"morning_agenda": False, "agenda_time": "09:00", "remind_before": 0, "escalate_after": 0, "escalate_to": None}
         return self.http("/api/notices", values | settings | {"recipients": list(agreed)}, self.owner)[0]
+
+    def receive(self, staff, body, kind="text"):
+        with self.db() as db:
+            db.execute("INSERT INTO inbound(id,staff,kind,body,at,provider,connection_id) VALUES (?,?,?,?,?,'openwa',?)",
+                       (os.urandom(8).hex(), staff, kind, body, app.stamp(self.at), app.connection_id()))
+        with saas.workspace(self.company):
+            whatsapp.process_incoming()
+        return self.sent(staff, "reply")[-1]
+
+    def offered(self, staff, kind=None):
+        """The newest message someone can answer by tapping."""
+        with self.db() as db:
+            row = dict(db.execute("SELECT * FROM outbox WHERE staff=? AND choices IS NOT NULL AND (? IS NULL OR kind=?) ORDER BY id DESC LIMIT 1",
+                                  (staff, kind, kind)).fetchone())
+        return row | {"labels": answers.labels(row["choices"])}
+
+    def press(self, message, label, **changes):
+        """What the gateway reports when someone taps a button on a message that has reached them."""
+        with self.db() as db:
+            db.execute("UPDATE outbox SET status='accepted' WHERE id=?", (message["id"],))
+        self.presses = getattr(self, "presses", 0) + 1
+        return {"event": "message.received", "sessionId": "s", "data": {
+            "id": f"3EB0{self.presses:012X}", "from": "111222333@lid", "chatId": "111222333@lid", "fromMe": False, "type": "text", "body": label,
+            "button": {"id": f"teamdesk:{message['id']}:{message['labels'].index(label)}", "text": label},
+            "timestamp": int(self.at.timestamp())} | changes}
+
+    def tap(self, staff, label, message=None, voter=None, event=None):
+        """Tap an answer and return the reply, or None if nothing happened."""
+        message = message or self.offered(staff)
+        self.assertIn(label, message["labels"])
+        with self.db() as db:
+            phone = db.execute("SELECT phone FROM staff WHERE id=?", (voter or staff,)).fetchone()["phone"]
+            before = db.execute("SELECT max(id) FROM outbox").fetchone()[0]
+        event = event or self.press(message, label)
+        with saas.workspace(self.company), patch.object(openwa, "now", lambda: self.at), patch.object(openwa, "sender_phone", return_value=phone):
+            openwa.ingest(event)
+            whatsapp.process_incoming()
+        with self.db() as db:
+            reply = db.execute("SELECT body FROM outbox WHERE id>? AND staff=? AND kind='reply' ORDER BY id DESC", (before, staff)).fetchone()
+        return reply["body"] if reply else None
+
+
+class TaskTest(TeamWorkspace):
+    """Projects, checklists, reviews, notices and drafts."""
 
     def test_older_workspace_is_upgraded_in_place(self):
         path = saas.workspace_path(self.company["id"])
@@ -892,14 +936,6 @@ class TaskTest(Workspaces):
         with self.db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 2)
 
-    def receive(self, staff, body, kind="text"):
-        with self.db() as db:
-            db.execute("INSERT INTO inbound(id,staff,kind,body,at,provider,connection_id) VALUES (?,?,?,?,?,'openwa',?)",
-                       (os.urandom(8).hex(), staff, kind, body, app.stamp(self.at), app.connection_id()))
-        with saas.workspace(self.company):
-            whatsapp.process_incoming()
-        return self.sent(staff, "reply")[-1]
-
     def test_voice_notes_become_drafts(self):
         note = json.dumps({"data": "UklGRg==", "mimetype": "audio/ogg; codecs=opus"})
         self.assertIn("Voice notes aren't set up here yet. Send your command as text", self.receive(ASHA, note, "openwa_audio"))
@@ -948,38 +984,6 @@ class TaskTest(Workspaces):
         self.assertNotIn("stock", "".join(logs.output))
         with self.db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
-
-    def offered(self, staff, kind=None):
-        """The newest message someone can answer by tapping."""
-        with self.db() as db:
-            row = dict(db.execute("SELECT * FROM outbox WHERE staff=? AND choices IS NOT NULL AND (? IS NULL OR kind=?) ORDER BY id DESC LIMIT 1",
-                                  (staff, kind, kind)).fetchone())
-        return row | {"labels": answers.labels(row["choices"])}
-
-    def press(self, message, label, **changes):
-        """What the gateway reports when someone taps a button on a message that has reached them."""
-        with self.db() as db:
-            db.execute("UPDATE outbox SET status='accepted' WHERE id=?", (message["id"],))
-        self.presses = getattr(self, "presses", 0) + 1
-        return {"event": "message.received", "sessionId": "s", "data": {
-            "id": f"3EB0{self.presses:012X}", "from": "111222333@lid", "chatId": "111222333@lid", "fromMe": False, "type": "text", "body": label,
-            "button": {"id": f"teamdesk:{message['id']}:{message['labels'].index(label)}", "text": label},
-            "timestamp": int(self.at.timestamp())} | changes}
-
-    def tap(self, staff, label, message=None, voter=None, event=None):
-        """Tap an answer and return the reply, or None if nothing happened."""
-        message = message or self.offered(staff)
-        self.assertIn(label, message["labels"])
-        with self.db() as db:
-            phone = db.execute("SELECT phone FROM staff WHERE id=?", (voter or staff,)).fetchone()["phone"]
-            before = db.execute("SELECT max(id) FROM outbox").fetchone()[0]
-        event = event or self.press(message, label)
-        with saas.workspace(self.company), patch.object(openwa, "now", lambda: self.at), patch.object(openwa, "sender_phone", return_value=phone):
-            openwa.ingest(event)
-            whatsapp.process_incoming()
-        with self.db() as db:
-            reply = db.execute("SELECT body FROM outbox WHERE id>? AND staff=? AND kind='reply' ORDER BY id DESC", (before, staff)).fetchone()
-        return reply["body"] if reply else None
 
     def test_a_task_can_be_done_entirely_by_tapping(self):
         task = self.task(checklist=["Draft", "Final"])
@@ -1064,14 +1068,14 @@ class TaskTest(Workspaces):
         self.assertEqual(self.say(RAVI, "cancel"), "Nothing was sent.")
         self.tap(RAVI, "Write an update", self.offered(RAVI, "task"))
         self.assertIn("marked started", self.say(RAVI, f"task {task} started"))  # A command replaces the question.
-        self.assertIn("My tasks", self.say(RAVI, "Nearly there"))
+        self.assertIn("Is this a work update", self.say(RAVI, "Nearly there"))
         self.tap(RAVI, "Write an update", self.offered(RAVI, "task"))
         self.tap(RAVI, "Done", self.offered(RAVI, "task"))
-        self.assertIn("My tasks", self.say(RAVI, "All finished"))
+        self.assertIn("Is this a work update", self.say(RAVI, "All finished"))
         self.task()
         self.tap(RAVI, "Write an update")
         self.clock(22, 15, 31)
-        self.assertIn("My tasks", self.say(RAVI, "Back to it"))
+        self.assertIn("Is this a work update", self.say(RAVI, "Back to it"))
         with self.db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM task_history WHERE note IS NOT NULL").fetchone()[0], 0)
 
@@ -1095,7 +1099,7 @@ class TaskTest(Workspaces):
         self.say(RAVI, "yes")
         self.assertEqual(asked(RAVI, "Cancel"), f"Send your message about task #{task}.")
         self.assertEqual(self.tap(RAVI, "Cancel", earlier | {"labels": ["Cancel"]}), "Nothing was sent.")  # Asked twice, cancelled from the first.
-        self.assertIn("My tasks", self.say(RAVI, "Nearly there"))  # So this isn't taken as the update.
+        self.assertIn("Is this a work update", self.say(RAVI, "Nearly there"))  # So this isn't taken as the update.
         self.assertEqual(self.tap(RAVI, "Cancel", earlier | {"labels": ["Cancel"]}), "That isn’t waiting for an answer any more.")
         self.assertEqual(self.details(task)["history"][-1]["note"], None)
         self.say(RAVI, f"task {task} check 4")

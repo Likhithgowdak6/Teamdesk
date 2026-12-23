@@ -12,8 +12,10 @@ from datetime import datetime, timedelta
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import ai
 import answers
 import openwa_gateway as openwa
+import updates
 from teamdesk import (DEMO, MANAGERS, WHATSAPP_PROVIDER, Problem, WORKSPACE, answer_tap, connection_id, document_filename, handle_chat, log_chat,
                       now, parse, provider, provider_option, person, reply_whatsapp, save_document, save_tap, sent_at, stamp,
                       tick, transaction, unrecognized)
@@ -118,8 +120,12 @@ def request(url, token, body=None, content_type="application/json", max_bytes=10
         return content
 
 
+def can_hear():
+    return ai.can_hear() or bool(TRANSCRIBE_KEY)
+
+
 def voice_text(media_id):
-    if not TRANSCRIBE_KEY:
+    if not can_hear():
         return None
     audio, mime = meta_media(media_id)
     return transcribe(audio, mime)
@@ -140,7 +146,7 @@ def openwa_voice_text(body):
     media = json.loads(body)
     encoded = media.get("data")
     mime = media.get("mimetype")
-    if TRANSCRIBE_KEY and isinstance(encoded, str) and isinstance(mime, str):
+    if can_hear() and isinstance(encoded, str) and isinstance(mime, str):
         return transcribe(base64.b64decode(encoded, validate=True), mime.split(";")[0])
     return None
 
@@ -149,22 +155,19 @@ def transcribe(audio, mime):
     extensions = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/wav": "wav", "audio/webm": "webm"}
     if mime not in extensions:
         return None
-    boundary = secrets.token_hex(16)
-    model = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe")
-    payload = (
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.{extensions[mime]}\"\r\n"
-        f"Content-Type: {mime}\r\n\r\n"
-    ).encode() + audio + f"\r\n--{boundary}--\r\n".encode()
-    response = request("https://api.openai.com/v1/audio/transcriptions", TRANSCRIBE_KEY, payload,
-                       f"multipart/form-data; boundary={boundary}")
+    if ai.can_hear():
+        return ai.attempt(ai.transcribe, audio, mime, extensions[mime])
+    payload, content_type = ai.form({"model": os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe")}, f"voice.{extensions[mime]}", mime, audio)
+    response = request("https://api.openai.com/v1/audio/transcriptions", TRANSCRIBE_KEY, payload, content_type)
     return json.loads(response).get("text", "").strip()[:1200]
 
 
 def extract(name, model, instructions, text, properties):
-    """Ask the configured provider for exactly these fields. Returns None unless it completes with all of them."""
+    """Ask for exactly these fields, with the workspace's own key if it has one. Returns None unless all of them come back."""
+    if ai.current():
+        return ai.attempt(ai.ask, name, instructions, text, properties)
     payload = {
-        "model": model, "store": False, "max_output_tokens": 300, "instructions": instructions, "input": text,
+        "model": model, "store": False, "max_output_tokens": 2000, "instructions": instructions, "input": text,
         "text": {"format": {"type": "json_schema", "name": name, "strict": True, "schema": {
             "type": "object", "additionalProperties": False, "properties": properties, "required": list(properties)}}},
     }
@@ -180,7 +183,7 @@ def extract(name, model, instructions, text, properties):
 
 
 def parse_bookkeeping(text):
-    draft = extract("ledger_draft", os.getenv("OPENAI_BOOKKEEPING_MODEL", "gpt-4.1-mini"), (
+    draft = extract("ledger_draft", os.getenv("OPENAI_BOOKKEEPING_MODEL", "gpt-6-luna"), (
         "Extract one completed INR payment or receipt from the statement, using only the supplied facts. "
         "Return paise as an integer and a short, faithful description. If amount, direction or currency is unclear, "
         "or if the message contains multiple transactions or a future obligation, return direction unclear. "
@@ -198,7 +201,7 @@ def parse_bookkeeping(text):
 
 def parse_task(text, at):
     """Turn an unusual task request into fields. Only the message and the current time are sent, never the staff list."""
-    fields = extract("task_draft", os.getenv("OPENAI_TASK_MODEL", "gpt-4.1-mini"), (
+    fields = extract("task_draft", os.getenv("OPENAI_TASK_MODEL", "gpt-6-luna"), (
         "The message may ask for one task to be given to one colleague, in English, Hindi, Kannada or a mix. "
         f"It was sent on {at:%A %Y-%m-%d at %H:%M} India time. Extract only what it says. Copy the colleague's name as written and "
         "keep the title short, in the message's own language. Write the deadline as YYYY-MM-DD HH:MM. Leave a field empty if the message "
@@ -238,7 +241,31 @@ def incoming_document(row):
     return {"title": title[1], "content": content}
 
 
+def sort_message(row, text):
+    """Ask the workspace's AI provider whether a team member's own words are about work. None leaves it to them."""
+    with transaction() as db:
+        sender = person(db, row["staff"])
+        if sender["role"] == "owner" or updates.small_talk(text) or len(text) > 1200 or not unrecognized(db, sender, text, now()):
+            return None
+        items = updates.open_items(db, sender["id"])
+    return ai.attempt(ai.judge, text, items)
+
+
+def sort_waiting():
+    """Sort messages that arrived while the provider was unavailable, or before a key was saved."""
+    if not ai.current():
+        return
+    with transaction() as db:
+        waiting = updates.unsorted(db, now())
+    for row in waiting:
+        verdict = ai.attempt(ai.judge, row["body"], row["items"])
+        if verdict:
+            with transaction() as db:
+                updates.sorted_later(db, row["id"], verdict)
+
+
 def process_incoming():
+    own_key = ai.current() is not None
     with transaction() as db:
         batch = db.execute("SELECT * FROM inbound WHERE done=0 AND provider=? AND connection_id IS ? ORDER BY rowid LIMIT 15",
                            (provider(), connection_id())).fetchall()
@@ -257,8 +284,8 @@ def process_incoming():
                 text = voice_text(text) if row["kind"] == "audio" else openwa_voice_text(text)
             except (OSError, ValueError, KeyError):
                 text = None
-        parsed, task = None, None
-        if AI_TASKS and TRANSCRIBE_KEY and text and row["kind"] in {"text", "audio", "openwa_audio"}:
+        parsed, task, verdict = None, None, None
+        if (own_key or AI_TASKS and TRANSCRIBE_KEY) and text and row["kind"] in {"text", "audio", "openwa_audio"}:
             with transaction() as db:
                 sender = person(db, row["staff"])
                 unclear = sender["role"] in MANAGERS and len(text.split()) > 3 and unrecognized(db, sender, text, now())
@@ -267,7 +294,9 @@ def process_incoming():
                     task = parse_task(text, now())
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     logging.info("The task drafting provider could not prepare a draft.")
-        if AI_BOOKKEEPING and TRANSCRIBE_KEY and text and text.strip().lower().startswith("book "):
+        if own_key and text and not task and row["kind"] in {"text", "audio", "openwa_audio"}:
+            verdict = sort_message(row, text)
+        if (own_key or AI_BOOKKEEPING and TRANSCRIBE_KEY) and text and text.strip().lower().startswith("book "):
             with transaction() as db:
                 is_owner = person(db, row["staff"])["role"] == "owner"
             if is_owner:
@@ -298,11 +327,11 @@ def process_incoming():
                 log_chat(db, row["staff"], "user", row["body"], at, "whatsapp")
             elif text:
                 handle_chat(db, person(db, row["staff"]), text, at, "whatsapp", parsed_command=parsed, parsed_task=task,
-                            sent=parse(row["at"]), voice=row["kind"] in {"audio", "openwa_audio"})
+                            sent=parse(row["at"]), voice=row["kind"] in {"audio", "openwa_audio"}, verdict=verdict)
             else:
                 log_chat(db, row["staff"], "user", "Voice note", at, "whatsapp")
                 example = "“Assign Rahul to review designs by tomorrow at 3 pm”" if person(db, row["staff"])["role"] in MANAGERS else "“Task 5 done”"
-                reply_whatsapp(db, row["staff"], ("I couldn't read that voice note." if TRANSCRIBE_KEY else "Voice notes aren't set up here yet.")
+                reply_whatsapp(db, row["staff"], ("I couldn't read that voice note." if can_hear() else "Voice notes aren't set up here yet.")
                                + f" Send your command as text, for example {example}.", at)
             db.execute("UPDATE inbound SET done=1,body=CASE WHEN kind IN ('openwa_audio','openwa_document','document') "
                        "THEN '' ELSE body END WHERE id=?",
@@ -397,6 +426,7 @@ def run_worker(stop):
             if connected():
                 process_incoming()
                 deliver()
+                sort_waiting()
         except Exception:
             logging.exception("Teamdesk scheduler encountered an error")
         stop.wait(4)

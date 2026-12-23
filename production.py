@@ -148,6 +148,7 @@ def run_company(company, first_run):
             if whatsapp.connected():
                 whatsapp.process_incoming()
                 whatsapp.deliver()
+                whatsapp.sort_waiting()
     except Exception:
         logging.exception("Worker failed for workspace %s", company["id"])
 
@@ -219,6 +220,11 @@ def check_backup(root):
         if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise RuntimeError("Backup registry is corrupt.")
         companies = db.execute("SELECT id,credentials FROM companies").fetchall()
+        # Backups made before AI keys could be saved don't have this table.
+        keys = db.execute("SELECT secret FROM ai_keys").fetchall() if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_keys'").fetchone() else []
+    for secret, in keys:
+        saas.cipher().decrypt(secret)
     for company_id, credentials in companies:
         path = root / saas.workspace_path(company_id).relative_to(saas.DATA)
         if not path.is_file():

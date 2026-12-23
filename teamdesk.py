@@ -15,6 +15,8 @@ from pathlib import Path
 
 import answers
 import drafting
+import updates
+import visits
 from answers import option, tappable
 
 ZONE = timezone(timedelta(hours=5, minutes=30), "IST")
@@ -115,6 +117,16 @@ CREATE TABLE IF NOT EXISTS task_templates (
     checklist TEXT NOT NULL, creator INTEGER NOT NULL REFERENCES staff(id), updated TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (key TEXT PRIMARY KEY, at TEXT NOT NULL, ref INTEGER);
+CREATE TABLE IF NOT EXISTS visits (
+    task INTEGER PRIMARY KEY REFERENCES tasks(id), place TEXT, stage TEXT NOT NULL DEFAULT 'planned', since TEXT,
+    expected TEXT NOT NULL, asks INTEGER NOT NULL DEFAULT 0, asked TEXT, answered TEXT, confirmed TEXT, late TEXT, tell TEXT, given TEXT
+);
+CREATE TABLE IF NOT EXISTS updates (
+    id INTEGER PRIMARY KEY, staff INTEGER NOT NULL REFERENCES staff(id), chat INTEGER REFERENCES chats(id), task INTEGER REFERENCES tasks(id),
+    body TEXT NOT NULL, summary TEXT, sort TEXT NOT NULL, problem INTEGER NOT NULL DEFAULT 0, source TEXT, at TEXT NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0, tried TEXT
+);
+CREATE INDEX IF NOT EXISTS updates_sort ON updates(sort, id);
 CREATE INDEX IF NOT EXISTS checklist_task ON task_checklist(task, position);
 CREATE INDEX IF NOT EXISTS attendance_day ON attendance(day);
 CREATE INDEX IF NOT EXISTS tasks_staff ON tasks(staff, status);
@@ -358,9 +370,9 @@ def add_staff(db, actor, data):
 
 
 def log_chat(db, staff, side, body, at, channel, sender=None, delivery=None):
-    db.execute("INSERT INTO chats(staff,side,body,at,channel,sender,delivery) VALUES (?,?,?,?,?,?,?)", (
+    return db.execute("INSERT INTO chats(staff,side,body,at,channel,sender,delivery) VALUES (?,?,?,?,?,?,?)", (
         staff, side, body, stamp(at), channel, sender, delivery,
-    ))
+    )).lastrowid
 
 
 def queue_whatsapp(db, staff, kind, body, at, task=None):
@@ -519,6 +531,26 @@ def seed(db):
     db.execute("INSERT INTO reminders(staff,title,due) VALUES (1,?,?)", (
         "Call the vendor about the new quote", stamp(at + timedelta(hours=2)),
     ))
+    trips = [
+        ("Sharma Residence", 3, "12 Hill Road, Bandra West", "Family portrait. Carry the backdrop stand.", -70, (("confirmed", 160), ("coming", 110), ("reached", 66), ("working", 58))),
+        ("Acme product shoot", 5, "Unit 4, Sun Mill Compound", None, -45, (("coming", 80), ("reached", 44), ("working", 40), ("stopped", 12))),
+        ("Lakeview Convention Hall", 4, None, "Check the stage and the power points before the wedding.", -30, ()),
+        ("Patel engagement", 3, "Green Park Banquets", None, 240, (("confirmed", 100),)),
+    ]
+    for title, staff, place, description, due, steps in trips:
+        task = make_task(db, person(db, 1), {"title": title, "staff": staff, "due": stamp(at + timedelta(minutes=due)), "visit": True, "place": place,
+                                             "description": description}, at - timedelta(minutes=180), announce=False, repeated=True)
+        for step, minutes in steps:
+            visits.step(db, person(db, staff), task, step, at - timedelta(minutes=minutes))
+        if not steps:
+            db.execute("UPDATE visits SET asks=2,asked=? WHERE task=?", (stamp(at + timedelta(minutes=due)), task))
+        if title == "Acme product shoot":
+            visits.give_reason(db, person(db, staff), task, "Client asked to wait", at - timedelta(minutes=11))
+    updates.save(db, 3, "Lights are set, first family is here. We need one more hour because two people are late", at - timedelta(minutes=35),
+                 "work", "ai", summary="Lights are set. The shoot needs one more hour because two people are late.", problem=True)
+    updates.save(db, 4, "Collected the album samples from the printer", at - timedelta(minutes=130), "work", "person")
+    updates.save(db, 5, "Hi, how are you doing? My day was good", at - timedelta(minutes=150), "chat", "ai")
+    updates.save(db, 4, "The hall manager called about tomorrow", at - timedelta(minutes=20), "unsure", "ai")
 
 
 def off_day(day, settings):
@@ -718,9 +750,12 @@ def task_options(db, actor, task_id):
     number = task["id"]
     done, items = checklist_progress(db, number)
     checklist = [option(f"Checklist ({done} of {items})", f"task {number} checklist")] if items else []
-    if task["review"] == "pending":
-        return review_options(db, task) + checklist if task["reviewer"] == actor["id"] else []
-    if task["status"] == "completed" or task["staff"] != actor["id"]:
+    if task["review"] == "pending" and task["reviewer"] == actor["id"]:
+        return review_options(db, task) + checklist
+    visit = visits.find(db, number)
+    if visit:
+        return visits.options(visit) if task["staff"] == actor["id"] else []
+    if task["review"] == "pending" or task["status"] == "completed" or task["staff"] != actor["id"]:
         return []
     move = {"assigned": ("Start", "started"), "started": ("Pause", "paused"), "paused": ("Resume", "started")}[task["status"]]
     third = checklist if done < items else [option("Write an update", f"task {number} update")]
@@ -735,6 +770,10 @@ def review_options(db, task):
     seen = submission(db, task["id"])["id"]
     return [option("Approve", f"approve task {task['id']}", seen=seen),
             option("Request changes", f"request changes on task {task['id']}", seen=seen)]
+
+
+def noun(db, task_id):
+    return "visit" if db.execute("SELECT 1 FROM visits WHERE task=?", (task_id,)).fetchone() else "task"
 
 
 def with_task(db, actor, text, task_id):
@@ -757,7 +796,9 @@ def open_a_task(db, actor, text, tasks):
     return tappable(text, [option(f"#{task['id']} {task['title']}", f"task {task['id']}") for task in tasks[:10]], short="Open a task")
 
 
-def assignment_text(db, task_id, intro=""):
+def assignment_text(db, task_id, at, intro=""):
+    if noun(db, task_id) == "visit":
+        return visits.assignment_text(db, task_id, at, intro)
     task = db.execute("SELECT t.*,p.name AS project_name FROM tasks t LEFT JOIN projects p ON p.id=t.project WHERE t.id=?",
                       (task_id,)).fetchone()
     items = db.execute("SELECT count(*) FROM task_checklist WHERE task=?", (task_id,)).fetchone()[0]
@@ -774,7 +815,7 @@ def assignment_text(db, task_id, intro=""):
                     f"Task #{task_id}: choose an answer")
 
 
-def make_task(db, actor, data, at, announce=True):
+def make_task(db, actor, data, at, announce=True, repeated=False):
     manager(actor)
     request = data.get("request")
     if request is not None:
@@ -790,6 +831,12 @@ def make_task(db, actor, data, at, announce=True):
     project = open_project(db, data.get("project"))
     reviewer = eligible_reviewer(db, data.get("reviewer"), assignee["id"])
     checklist = clean_checklist(data.get("checklist"))
+    visit = data.get("visit") is True
+    place = visits.clean_place(data.get("place")) if visit else None
+    if visit and not due:
+        raise Problem("Choose when they should reach the client.")
+    if visit and not repeated and parse(due) <= at - timedelta(minutes=5):
+        raise Problem("Choose a time that hasn’t passed yet.")
     repeat = data.get("repeat") or None
     if repeat and (repeat not in ("daily", "weekly", "monthly") or not due or parse(due) <= at):
         raise Problem("Recurring tasks need a future deadline and a daily, weekly, or monthly schedule.")
@@ -798,6 +845,8 @@ def make_task(db, actor, data, at, announce=True):
     ))
     task_id = row.lastrowid
     record(db, task_id, actor, "assigned", at)
+    if visit:
+        visits.add(db, task_id, place, due)
     db.executemany("INSERT INTO task_checklist(task,position,title) VALUES (?,?,?)",
                    ((task_id, position, item) for position, item in enumerate(checklist)))
     if repeat:
@@ -807,7 +856,7 @@ def make_task(db, actor, data, at, announce=True):
     if request:
         once(db, request, at, task_id)
     if announce:
-        notify(db, assignee["id"], "task", assignment_text(db, task_id), at)
+        notify(db, assignee["id"], "task", assignment_text(db, task_id, at), at)
     return task_id
 
 
@@ -826,20 +875,24 @@ def stop_repeating(db, actor, task_id):
 
 def recurring_tasks(db, at, settings):
     rows = db.execute("""
-        SELECT t.*,s.cadence,s.next_due,s.anchor_day FROM task_schedules s
-        JOIN tasks t ON t.id=s.id WHERE s.active=1 AND s.next_due<=?
+        SELECT t.*,s.cadence,s.next_due,s.anchor_day,v.task AS visit,v.place FROM task_schedules s
+        JOIN tasks t ON t.id=s.id LEFT JOIN visits v ON v.task=t.id WHERE s.active=1 AND s.next_due<=?
     """, (stamp(datetime.combine(at.date(), time.max, ZONE)),)).fetchall()
     for row in rows:
         due = parse(row["next_due"])
         while due.date() < at.date():
             due = next_repeat(due, row["cadence"], row["anchor_day"])
-        if due.date() == at.date() and at.time() >= time.fromisoformat(settings["start"]):
+        begin = datetime.combine(due.date(), time.fromisoformat(settings["start"]), ZONE)
+        if row["visit"]:
+            begin = min(begin, due - timedelta(hours=2))  # An early visit can't wait for the office to open.
+        if due.date() == at.date() and at >= begin:
             project = db.execute("SELECT id FROM projects WHERE id=? AND archived IS NULL", (row["project"],)).fetchone()
             make_task(db, person(db, row["creator"]), {
                 "title": row["title"], "staff": row["staff"], "priority": row["priority"], "due": stamp(due),
                 "description": row["description"], "project": project["id"] if project else None, "reviewer": row["reviewer"],
                 "checklist": [item["title"] for item in checklist_items(db, row["id"])],
-            }, at)
+                "visit": bool(row["visit"]), "place": row["place"],
+            }, at, repeated=True)
             due = next_repeat(due, row["cadence"], row["anchor_day"])
         db.execute("UPDATE task_schedules SET next_due=? WHERE id=?", (stamp(due), row["id"]))
 
@@ -865,6 +918,10 @@ def change_task(db, actor, task_id, status, at, announce=True):
                       else f"Task #{task['id']} is waiting for review.", 409)
     if status == task["status"]:
         return None
+    visit = visits.find(db, task["id"])
+    if visit and visit["stage"] not in ("leaving", *visits.CLOSED):
+        visits.step(db, actor, task["id"], {"started": "working", "paused": "stopped", "completed": "finished"}.get(status), at)
+        return "review" if get_task(db, actor, task["id"])["review"] == "pending" else None
     if status not in TRANSITIONS[task["status"]]:
         raise Problem(f"This task cannot move from {task['status']} to {status}.")
     if status == "completed":
@@ -959,10 +1016,11 @@ def reassign_task(db, actor, task_id, staff, at, expected=None):
         # Time already recorded stays with the task and only runs again once the new person starts.
         status = "paused"
         record(db, task["id"], actor, status, at)
+    visits.hand_over(db, task["id"], at)
     db.execute("UPDATE tasks SET staff=?,status=? WHERE id=?", (member["id"], status, task["id"]))
     record(db, task["id"], actor, status, at, "reassigned", f"{previous['name']} → {member['name']}")
     cancel_reminders(db, task["id"])
-    notify(db, member["id"], "task", assignment_text(db, task["id"], f"{actor['name']} gave you this task. "), at)
+    notify(db, member["id"], "task", assignment_text(db, task["id"], at, f"{actor['name']} gave you this {noun(db, task['id'])}. "), at)
     others = {previous["id"], task["creator"]} - {actor["id"], member["id"]}
     for other in sorted(others):
         notify(db, other, "task_update", f"Task #{task['id']}: {task['title']} moved from {previous['name']} to {member['name']}."
@@ -994,10 +1052,18 @@ def edit_task(db, actor, data, at):
     if "project" in data:
         project = open_project(db, data["project"], task["project"])
         change("project", project, f"Project: {get_project(db, project)['name']}" if project else "Removed from its project")
+    visit = visits.find(db, task["id"])
     if "due" in data:
         due = stamp(local_datetime(data["due"])) if data["due"] else None
         if (due or "")[:16] != (task["due"] or "")[:16]:  # A form only sends minutes.
-            change("due", due, f"Deadline: {when(due)}" if due else "Deadline removed")
+            if visit and not (due and parse(due) > at):
+                raise Problem("Choose a time that hasn’t passed yet.")
+            change("due", due, f"{'New time' if visit else 'Deadline'}: {when(due)}" if due else "Deadline removed")
+    if visit and "place" in data:
+        place = visits.clean_place(data["place"])
+        if place != visit["place"]:
+            visits.change(db, visit, place=place)
+            changes.append(f"Address: {place}" if place else "Address removed")
     if "reviewer" in data:
         reviewer = eligible_reviewer(db, data["reviewer"], task["staff"])
         change("reviewer", reviewer, f"Reviewer: {person(db, reviewer)['name']}" if reviewer else "Review no longer needed")
@@ -1013,6 +1079,8 @@ def edit_task(db, actor, data, at):
         if values["due"] and parse(values["due"]) <= at:
             db.execute("INSERT INTO task_followups(task) VALUES (?)", (task["id"],))
         cancel_reminders(db, task["id"])
+        if visit:
+            visits.reschedule(db, task["id"], values["due"], at)
     if "reviewer" in values:
         db.execute("UPDATE outbox SET status='blocked',detail='The task changed before this was sent.' "
                    "WHERE task=? AND kind='task_review' AND status='pending'", (task["id"],))
@@ -1023,7 +1091,7 @@ def edit_task(db, actor, data, at):
     summary = ". ".join(changes)
     record(db, task["id"], actor, task["status"], at, "edited", summary)
     if task["staff"] != actor["id"]:
-        notify(db, task["staff"], "task_update", with_task(db, person(db, task["staff"]), f"{actor['name']} updated task #{task['id']}: "
+        notify(db, task["staff"], "task_update", with_task(db, person(db, task["staff"]), f"{actor['name']} updated {noun(db, task['id'])} #{task['id']}: "
                                                            f"{values.get('title', task['title'])}. {summary}.", task["id"]), at)
     if values.get("reviewer") not in (None, actor["id"]) and task["review"] == "pending":
         notify(db, values["reviewer"], "task_review", review_text(db, task, person(db, task["staff"])["name"]), at, task["id"])
@@ -1149,13 +1217,22 @@ def template_records(db, actor):
 
 def task_note(db, actor, task_id, note, at):
     task = get_task(db, actor, task_id)
-    if task["status"] == "completed":
+    if closed_to_notes(db, task):
         raise Problem("This task is already complete.")
     note = required(note, "Progress update", 500)
     db.execute("INSERT INTO task_history(task,actor,status,at,note) VALUES (?,?,?,?,?)",
                (task["id"], actor["id"], task["status"], stamp(at), note))
+    updates.from_task(db, task, actor, note, at)
+    if task["staff"] == actor["id"]:
+        visits.replied(db, actor["id"], at)
     if task["creator"] != actor["id"]:
-        notify(db, task["creator"], "task_update", f"Task #{task['id']} update from {actor['name']}: {note}", at)
+        notify(db, task["creator"], "task_update", f"{noun(db, task['id']).capitalize()} #{task['id']} update from {actor['name']}: {note}", at)
+
+
+def closed_to_notes(db, task):
+    """A finished visit still takes updates until the person is back."""
+    visit = visits.find(db, task["id"])
+    return not visits.going(visit) if visit else task["status"] == "completed"
 
 
 def task_minutes(history, at):
@@ -1190,6 +1267,8 @@ def deadline_group(task, at):
     if not task["due"]:
         return None
     due = parse(task["due"])
+    if task["stage"] not in (None, *visits.BEFORE, "declined"):  # A visit is only late until they reach the client.
+        return "today" if due.date() == at.date() else None
     return "overdue" if due <= at else "today" if due.date() == at.date() else None
 
 
@@ -1198,23 +1277,26 @@ def task_records(db, actor, at, task_id=None):
     query = """
         SELECT t.id,t.title,t.staff,t.creator,t.due,t.priority,t.status,t.created,t.project,t.reviewer,t.review,
             s.name AS assignee,r.cadence AS repeat,r.active AS repeating,r.next_due,p.name AS project_name,p.client,
-            v.name AS reviewer_name,(SELECT count(*) FROM task_checklist c WHERE c.task=t.id) AS items,
+            v.name AS reviewer_name,w.stage,w.place,(SELECT count(*) FROM task_checklist c WHERE c.task=t.id) AS items,
             (SELECT count(*) FROM task_checklist c WHERE c.task=t.id AND c.done) AS items_done
         FROM tasks t JOIN staff s ON t.staff=s.id LEFT JOIN task_schedules r ON r.id=t.id
-        LEFT JOIN projects p ON p.id=t.project LEFT JOIN staff v ON v.id=t.reviewer
+        LEFT JOIN projects p ON p.id=t.project LEFT JOIN staff v ON v.id=t.reviewer LEFT JOIN visits w ON w.task=t.id
         WHERE (? OR t.staff=?) AND (? IS NULL OR t.id=?) ORDER BY t.id DESC
     """
     rows = db.execute(query, (actor["role"] in MANAGERS, actor["id"], task_id, task_id))
-    return [dict(row) | {"group": deadline_group(row, at)} for row in rows]
+    return [dict(row) | {"group": deadline_group(row, at), "stage_label": visits.STEPS.get(row["stage"], "Planned") if row["stage"] else None}
+            for row in rows]
 
 
 def task_details(db, actor, task_id, at):
     task = get_task(db, actor, task_id)
     history = task_history(db, actor, task["id"])
     latest = submission(db, task["id"]) if task["review"] == "pending" else None
+    visit = visits.find(db, task["id"])
     return task_records(db, actor, at, task["id"])[0] | {
         "description": task["description"], "checklist": checklist_items(db, task["id"]), "history": history,
         "worked_minutes": task_minutes(history, at), "submission": latest["id"] if latest else None,
+        "visit": visits.describe(db, visit, at) if visit else None,
     }
 
 
@@ -1369,6 +1451,7 @@ DAY_PARTS = {"morning": ("am", "10"), "afternoon": ("pm", "3"), "evening": ("pm"
 def plain_deadline(at, text):
     """Rewrite everyday wording such as "Friday evening" or "25th December, 3 p.m." into the forms due_label reads."""
     text = re.sub(r"\s+", " ", re.sub(r"\b([ap])\.?m\b\.?", r"\1m", text.lower().replace(",", " "))).strip(" .")
+    text = re.sub(r"\b(\d{1,2})\.([0-5]\d)(?= ?[ap]m\b)", r"\1:\2", text)
     text = re.sub(rf"\b({'|'.join(HOURS)})\b(?! (?:minutes?|hours?|days?))", lambda found: HOURS[found[1]], text)
     text = re.sub(rf"\b(?:in )?({'|'.join(HOURS)}) (?=minutes?$|hours?$|days?$)", lambda found: f"in {HOURS[found[1]]} ", text)
     text = re.sub(r"\bday after tomorrow\b", "overmorrow", text).replace("tonight", "today night")
@@ -1522,17 +1605,21 @@ def report_period(period, at):
 def daily_summary(db, at):
     today = at.date().isoformat()
     tasks = db.execute("SELECT id,status,title FROM tasks ORDER BY id DESC").fetchall()
-    completed = db.execute("SELECT count(*) FROM task_history WHERE status='completed' AND at LIKE ?",
-                           (today + "%",)).fetchone()[0]
-    updates = db.execute("SELECT count(*) FROM task_history WHERE at LIKE ? AND status!='assigned' "
-                         "AND (kind IS NULL OR kind IN ('submitted','approved'))",
-                         (today + "%",)).fetchone()[0]
+    completed = db.execute("SELECT count(DISTINCT h.task) FROM task_history h JOIN tasks t ON t.id=h.task "
+                           "WHERE h.status='completed' AND t.status='completed' AND h.at LIKE ?", (today + "%",)).fetchone()[0]
+    progress = db.execute("SELECT count(*) FROM task_history WHERE at LIKE ? AND status!='assigned' "
+                          "AND (kind IS NULL OR kind IN ('submitted','approved','visit:working','visit:stopped','visit:finished'))",
+                          (today + "%",)).fetchone()[0]
     attended = db.execute("SELECT count(*) FROM attendance WHERE day=?", (today,)).fetchone()[0]
     opened = [task for task in tasks if task["status"] != "completed"]
-    due = db.execute("SELECT count(*) FROM tasks WHERE status!='completed' AND review IS NOT 'pending' AND due<=?", (stamp(at),)).fetchone()[0]
-    lines = [f"Daily team summary · {at:%d %b}", f"{completed} tasks completed today · {updates} progress updates",
+    due = db.execute("SELECT count(*) FROM tasks WHERE status!='completed' AND review IS NOT 'pending' AND due<=? "
+                     "AND id NOT IN (SELECT task FROM visits WHERE stage NOT IN ('planned','coming','declined'))", (stamp(at),)).fetchone()[0]
+    lines = [f"Daily team summary · {at:%d %b}", f"{completed} tasks completed today · {progress} progress updates",
              f"{len(opened)} open · {due} overdue · {attended} checked in"]
-    lines.extend(f"#{task['id']} {task['title']} · {task['status']}" for task in opened[:8])
+    lines += visits.summary_lines(db, at, get_settings(db)) + updates.summary_lines(db, at)
+    going = {row["task"] for row in db.execute("SELECT task FROM visits")}
+    others = [task for task in opened if task["id"] not in going]
+    lines += ["", "Open tasks", *(f"#{task['id']} {task['title']} · {task['status']}" for task in others[:6])] if others else []
     return tappable("\n".join(lines), [option("Team tasks", "team tasks"), option("Team agenda", "team agenda")], short="See more")
 
 
@@ -1613,11 +1700,11 @@ def ask_note(db, actor, what, task_id, at, seen=None, sent=None):
         seen, question = submission(db, task["id"])["id"], "What should change on"
     else:
         task, question = get_task(db, actor, task_id), "What’s your update on"
-        if task["status"] == "completed":
+        if closed_to_notes(db, task):
             raise Problem("This task is already complete.")
     draft = {"type": "note", "what": what, "task": task["id"], "seen": seen, "at": stamp(at)}
     save_draft(db, actor, draft)
-    return note_question(draft, f"{question} task #{task['id']}? Send it as your next message")
+    return note_question(draft, f"{question} {noun(db, task['id'])} #{task['id']}? Send it as your next message")
 
 
 def note_wanted(db, actor, message, at):
@@ -1627,7 +1714,7 @@ def note_wanted(db, actor, message, at):
     if note.get("type") != "note" or at - parse(note["at"]) > timedelta(hours=1):
         return None
     key = re.sub(r"\s+", " ", message.strip()).rstrip(".!?").casefold()
-    about_task = r"(?:approved? |re-?assign |(?:request |ask for )?changes? (?:on|to|for|in) )?task\s*#?\d|reminder #?\d"
+    about_task = r"(?:approved? |re-?assign |(?:request |ask for )?changes? (?:on|to|for|in) )?(?:task|visit)\s*#?\d|reminder #?\d"
     if key in CONFIRM | CANCEL:
         return None
     if key in SHORT_COMMANDS or key in ATTENDANCE or re.match(about_task, key):
@@ -1641,8 +1728,15 @@ def save_note(db, actor, note, message, at):
     if note["what"] == "changes":
         decide_review(db, actor, note["task"], "changes", at, message.strip(), seen=note["seen"])
         return f"Changes requested on task #{note['task']}."
+    if note["what"] == "reason":
+        return visits.give_reason(db, actor, note["task"], message.strip(), at)
     task_note(db, actor, note["task"], message.strip(), at)
-    return with_task(db, actor, f"Progress saved on task #{note['task']}.", note["task"])
+    return note_saved(db, actor, note["task"])
+
+
+def note_saved(db, actor, task_id):
+    text = "Progress saved on task" if noun(db, task_id) == "task" else "Update saved on visit"
+    return with_task(db, actor, f"{text} #{task_id}.", task_id)
 
 
 def trailing_details(text, at, projects):
@@ -1688,7 +1782,7 @@ def matching_projects(projects, name):
 def join_day(text, phrase, due, at):
     """In "send it today by 5 pm" the day comes before the time, so read the two as one deadline."""
     day = re.search(r"\s+(?:on )?(day after tomorrow|tonight|today|tomorrow|[a-z]+day)$", text, re.I)
-    if day and re.fullmatch(r"(?:at )?\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?", phrase.strip(), re.I):
+    if day and re.fullmatch(r"(?:at )?\d{1,2}(?:[:.]\d{2})?\s*(?:[ap]\.?m\.?)?", phrase.strip(), re.I):
         joined = due_choices(at, f"{day[1]} {phrase}")
         if joined:
             return text[:day.start()], joined, False
@@ -1702,7 +1796,7 @@ def trailing_deadline(text, at):
         due = due_choices(at, text[marker.end():])
         if due:
             return join_day(text[:marker.start()], text[marker.end():], due, at)
-    for start in re.finditer(r"\s+(?=(?:today|tomorrow|tonight|day after tomorrow|in \d+|at \d|(?:on|next|this) )\b)", text, re.I):
+    for start in re.finditer(r"\s+(?=(?:today|tomorrow|tonight|day after tomorrow|in \d+|(?:on|next|this) )\b|at \d{1,2}(?!\d))", text, re.I):
         due = due_choices(at, text[start.end():])
         if due:
             return join_day(text[:start.start()], text[start.end():], due, at)
@@ -1733,6 +1827,9 @@ def draft_task(db, actor, people, member, text, at, spoken=None):
     directory = staff_list(db)
     draft = {"title": title[:150] if len(title) <= 150 else required(title, "Task"), "staff": None, "due": None,
              "priority": found["priority"] or "normal", "repeat": found["repeat"], "project": None, "ask": []}
+    destination = visits.named(draft["title"])
+    if destination:
+        draft |= {"visit": True, "asked_for": draft["title"], "title": destination}
     if len(people) == 1:
         draft["staff"] = people[0]["id"]
     else:
@@ -1752,6 +1849,8 @@ def draft_task(db, actor, people, member, text, at, spoken=None):
         draft["ask"].append({"field": "due", "text": f"{when(due[0])} has already passed. {WHEN_HINT}."})
     elif due:
         draft["due"] = due[0]
+    elif destination:
+        draft["ask"].append({"field": "due", "text": f"When should they reach {destination}? {WHEN_HINT}."})
     elif draft["repeat"]:
         draft["ask"].append({"field": "due", "text": f"Include the first deadline for a recurring task. {WHEN_HINT}."})
     if len(found["projects"]) > 1:
@@ -1767,23 +1866,28 @@ def draft_text(db, draft):
     if draft["ask"]:
         question = draft["ask"][0]
         options = [f"{number}. {label}" for number, (_, label) in enumerate(question.get("options", []), 1)]
-        about = [f"New task: {draft['title']}"] if draft["title"] else []
+        about = [f"New {'visit' if draft.get('visit') else 'task'}: {draft['title']}"] if draft["title"] else []
         ask = "\n".join([*about, question["text"]])
         if options:
             choices = [(label, str(number)) for number, (_, label) in enumerate(question["options"], 1)]
             return draft_question(draft, ask, [*choices, ("Cancel", "cancel")], "\n".join(["", *options, "Reply with a number, or “cancel”."]))
-        optional = question["field"] == "due" and not draft["repeat"]
+        optional = question["field"] == "due" and not draft["repeat"] and not draft.get("visit")
         return draft_question(draft, ask, [*([("No deadline", "no deadline")] if optional else []), ("Cancel", "cancel")],
                               " You can also reply “no deadline” or “cancel”." if optional else " You can also reply “cancel”.")
-    lines = [f"Task draft for {person(db, draft['staff'])['name']}", draft["title"]]
+    visit = draft.get("visit")
+    lines = [f"{'Visit' if visit else 'Task'} draft for {person(db, draft['staff'])['name']}", draft["title"]]
     if draft["due"]:
-        lines.append(f"Due {when(draft['due'])}")
+        lines.append(f"{'At' if visit else 'Due'} {when(draft['due'])}")
     if draft["repeat"]:
         lines.append(f"Repeats {draft['repeat']}")
     if draft["priority"] != "normal":
         lines.append(f"Priority {draft['priority']}")
     if draft["project"]:
         lines.append(f"Project: {project_label(get_project(db, draft['project']))}")
+    if visit:
+        lines.append("I’ll ask them at that time whether they’ve reached.")
+        return draft_question(draft, "\n".join(lines), [("Assign visit", "confirm"), ("Just a task", "just a task"), ("Cancel", "cancel")],
+                              "\nReply “confirm” to assign, “just a task” if nobody has to go there, or “cancel” to discard.")
     return draft_question(draft, "\n".join(lines), [("Assign", "confirm"), ("Cancel", "cancel")],
                           "\nReply “confirm” to assign or “cancel” to discard.")
 
@@ -1809,7 +1913,7 @@ def answer_draft(db, actor, message, at):
         value = next((option for option, label in options if label.casefold().startswith(answer.casefold())), None)
     elif field == "title":
         value = answer if len(answer) <= 150 else None
-    elif re.fullmatch(r"no (?:deadline|due date)|none", answer, re.I) and not draft["repeat"]:
+    elif re.fullmatch(r"no (?:deadline|due date)|none", answer, re.I) and not draft["repeat"] and not draft.get("visit"):
         value = "none"
     else:
         due = [value for value in due_choices(at, re.sub(r"^by ", "", answer, flags=re.I)) if value > at]
@@ -1860,7 +1964,11 @@ def settle_draft(db, actor, confirmed, at):
             save_draft(db, actor, draft)
         if draft.get("ask"):
             return draft_text(db, draft)
-        reply = f"Task #{make_task(db, actor, draft, at)} assigned."
+        task_id = make_task(db, actor, draft, at)
+        reply = f"Task #{task_id} assigned."
+        if draft.get("visit"):
+            reply = (f"Visit #{task_id} is set for {person(db, draft['staff'])['name']}. "
+                     f"I’ll ask them at {visits.moment(draft['due'], at)} whether they’ve reached.")
     db.execute("DELETE FROM drafts WHERE staff=?", (actor["id"],))
     return reply
 
@@ -1888,7 +1996,8 @@ ATTENDANCE = {
 }
 SHORT_COMMANDS = CONFIRM | CANCEL | {
     "my tasks", "tasks", "team tasks", "my agenda", "agenda", "team agenda", "my reminders", "reminders", "daily summary",
-    "my attendance", "help", "menu", "done", "complete", "completed", "stop updates", "start updates", "stop"}
+    "my attendance", "help", "menu", "done", "complete", "completed", "stop updates", "start updates", "stop",
+    "my visits", "visits", "team visits", "no change", "just a task"}
 
 
 def shift_options(db, actor, at):
@@ -1995,11 +2104,23 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
         return menu(db, actor, at)
     if key == "keep working":
         return "OK, your shift is still running."
+    if key == "no change":
+        return "OK, nothing else was recorded."
+    match = re.fullmatch(r"visit\s*#?(\d{1,10})(?:\s+(.+))?", normalized, re.I)
+    if match:
+        return visits.command(db, actor, int(match[1]), match[2] or "", at, sent)
+    if key in {"my visits", "visits", "team visits", "today's visits"}:
+        return visits.listed(db, actor, at, team=key != "my visits")
+    match = re.fullmatch(r"update (\d{1,15}) (work|chat)", key)
+    if match:
+        return updates.decide(db, actor, int(match[1]), match[2], at)
+    if key == "just a task":
+        return plain_task(db, actor)
     if key in {"daily summary", "team summary", "today's summary"}:
         manager(actor)
         return daily_summary(db, at)
     if key in CONFIRM | CANCEL:
-        return settle_draft(db, actor, key in CONFIRM, at)
+        return visits.yes_or_no(db, actor, key in CONFIRM, at, sent) or settle_draft(db, actor, key in CONFIRM, at)
     if key in {"my agenda", "agenda", "today", "my day"}:
         return agenda(db, actor, at)
     if key in {"team agenda", "manager agenda", "team today"}:
@@ -2078,7 +2199,7 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
     match = re.fullmatch(r"task\s*#?(\d{1,10}) (update|note)\s*:?\s+(.+)", normalized, re.I)
     if match:
         task_note(db, actor, int(match[1]), match[3], at)
-        return with_task(db, actor, f"Progress saved on task #{match[1]}.", int(match[1]))
+        return note_saved(db, actor, int(match[1]))
     match = re.fullmatch(r"task\s*#?(\d{1,10}) (?:update|note)", key)
     if match:
         return ask_note(db, actor, "update", int(match[1]), at)
@@ -2089,7 +2210,7 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
         open_tasks = db.execute("SELECT id,title FROM tasks WHERE staff=? AND status!='completed' AND review IS NOT 'pending' ORDER BY id",
                                 (actor["id"],)).fetchall()
         if len(open_tasks) == 1:
-            return finish_task(db, actor, open_tasks[0]["id"], at, "Task #{} completed.")
+            return finish_task(db, actor, open_tasks[0]["id"], at, "Task #{} completed.", sent)
         if open_tasks:
             return tappable("Which task did you finish?", [option(f"#{task['id']} {task['title']}", f"task {task['id']} done") for task in open_tasks],
                             "Which task did you finish? Send 'Task #ID done'. Use 'My tasks' to see your task IDs.")
@@ -2099,7 +2220,9 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
         task_id, verb = match.groups()
         status = ("paused" if verb.startswith("paus") else "completed" if verb in {"done", "complete", "completed"} else "started")
         if status == "completed":
-            return finish_task(db, actor, int(task_id), at, "Task #{} marked completed.")
+            return finish_task(db, actor, int(task_id), at, "Task #{} marked completed.", sent)
+        if noun(db, int(task_id)) == "visit":
+            return visits.answer(db, actor, int(task_id), "stopped" if status == "paused" else "working", at, sent)
         change_task(db, actor, int(task_id), status, at)
         return with_task(db, actor, f"Task #{task_id} marked {status}.", int(task_id))
     if key.startswith("remind me to "):
@@ -2139,7 +2262,8 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
         if not tasks:
             return "No tasks to show."
         counts = " · ".join(f"{sum(task['status'] == status for task in tasks)} {status}" for status in sorted(STATUSES))
-        lines = [f"#{task['id']} {task['title']} · {task['assignee']} · {review_label(task) or task['status']}" for task in tasks[:12]]
+        lines = [f"#{task['id']} {task['title']} · {task['assignee']} · {review_label(task) or (task['stage_label'] or task['status']).lower()}"
+                 for task in tasks[:12]]
         return open_a_task(db, actor, "\n".join([counts, *lines]), [task for task in tasks if task["status"] != "completed"])
     if "attendance" in key:
         periods = r"today|yesterday|daily|weekly|monthly|this week|last week|this month|last month|\d{4}-\d{2}-\d{2} to \d{4}-\d{2}-\d{2}"
@@ -2163,10 +2287,25 @@ def chat_command(db, actor, message, at, sent=None, seen=None):
             target = None if actor["role"] in MANAGERS else actor["id"]
         start, end = report_period(period, at)
         return attendance_summary(db, actor, start, end, at, target)
-    return answer_draft(db, actor, normalized, at) or loose_draft(db, actor, normalized, at) or menu(db, actor, at)
+    return (answer_draft(db, actor, normalized, at) or visits.said(db, actor, message, at, sent) or loose_draft(db, actor, normalized, at)
+            or menu(db, actor, at))
 
 
-def finish_task(db, actor, task_id, at, done):
+def plain_task(db, actor):
+    """The draft on screen was read as a visit, but nobody has to go anywhere."""
+    row = db.execute("SELECT data FROM drafts WHERE staff=?", (actor["id"],)).fetchone()
+    draft = json.loads(row["data"]) if row else {}
+    if not draft.get("visit"):
+        return NO_DRAFT
+    draft |= {"visit": False, "title": draft["asked_for"]}
+    save_draft(db, actor, draft)
+    return draft_text(db, draft)
+
+
+def finish_task(db, actor, task_id, at, done, sent=None):
+    visit = visits.find(db, task_id)
+    if visit and visit["stage"] not in ("leaving", *visits.CLOSED):
+        return visits.answer(db, actor, task_id, "finished", at, sent)
     if change_task(db, actor, task_id, "completed", at) == "review":
         return f"Task #{task_id} sent to {person(db, get_task(db, actor, task_id)['reviewer'])['name']} for review."
     return done.format(task_id)
@@ -2177,10 +2316,10 @@ def review_label(task):
 
 
 def unrecognized(db, actor, message, at):
-    """Whether no command understands this message. Whatever trying it did is undone."""
+    """Whether this is in someone's own words, not a command or an answer to a question. Whatever trying it did is undone."""
     db.execute("SAVEPOINT trial")
     try:
-        return chat_command(db, actor, message, at) == command_help(actor)
+        return note_wanted(db, actor, message, at) is None and chat_command(db, actor, message, at) == command_help(actor)
     except Problem:
         return False
     finally:
@@ -2188,9 +2327,9 @@ def unrecognized(db, actor, message, at):
         db.execute("RELEASE trial")
 
 
-def handle_chat(db, actor, message, at, channel="demo", parsed_command=None, parsed_task=None, sent=None, voice=False, tapped=None):
+def handle_chat(db, actor, message, at, channel="demo", parsed_command=None, parsed_task=None, sent=None, voice=False, tapped=None, verdict=None):
     message = required(message, "Message", 1200)
-    log_chat(db, actor["id"], "user", message, at, channel)
+    chat = log_chat(db, actor["id"], "user", message, at, channel)
     db.execute("SAVEPOINT chat_action")
     try:
         note = None if tapped or parsed_command else note_wanted(db, actor, message, at)
@@ -2202,6 +2341,9 @@ def handle_chat(db, actor, message, at, channel="demo", parsed_command=None, par
             reply = parsed_draft(db, actor, parsed_task, at)
         else:
             reply = chat_command(db, actor, parsed_command or message, at, sent)
+            if (reply == command_help(actor) and actor["role"] != "owner" and not parsed_command
+                    and message.strip().casefold().rstrip(".!?") not in {"help", "menu"}):
+                reply = updates.received(db, actor, chat, message, at, verdict, in_conversation(db, actor["id"], at)) or reply
     except Problem as error:
         db.execute("ROLLBACK TO chat_action")
         reply = error.args[0]  # Unlike str(error), this keeps its answers.
@@ -2238,7 +2380,7 @@ def tick(db, at):
         db.execute("UPDATE reminders SET notified=1 WHERE id=?", (row["id"],))
     tasks = db.execute("""
         SELECT t.id,t.staff,t.title,t.due FROM tasks t LEFT JOIN task_followups f ON t.id=f.task
-        WHERE t.status!='completed' AND t.review IS NOT 'pending' AND t.due<=? AND f.task IS NULL
+        WHERE t.status!='completed' AND t.review IS NOT 'pending' AND t.due<=? AND f.task IS NULL AND t.id NOT IN (SELECT task FROM visits)
     """, (stamp(at),)).fetchall()
     for task in tasks:
         if once(db, f"due:{task['id']}:{task['due']}", at):
@@ -2246,6 +2388,7 @@ def tick(db, at):
             notify(db, task["staff"], "task_due", progress_message(db, task, ask, f"{ask} Reply with your latest status."), at, task["id"])
         db.execute("INSERT INTO task_followups(task) VALUES (?)", (task["id"],))
         db.execute("INSERT OR REPLACE INTO daily_task_prompts VALUES (?,?)", (task["id"], at.date().isoformat()))
+    visits.watch(db, at)
     morning_agendas(db, at, settings)
     remind_before_deadlines(db, at, settings)
     escalate_overdue(db, at, settings)
@@ -2276,6 +2419,7 @@ def remind_before_deadlines(db, at, settings):
             AND (h.kind IN ('reassigned','edited') OR (h.kind IS NULL AND h.note IS NULL AND h.status='assigned'))) AS told
         FROM tasks t JOIN staff s ON s.id=t.staff
         WHERE s.alerts='on' AND t.status!='completed' AND t.review IS NOT 'pending' AND t.due>? AND t.due<=?
+            AND t.id NOT IN (SELECT task FROM visits)
     """, (stamp(at), stamp(at + lead))).fetchall():
         # Someone given the task, or its new deadline, inside this window has only just been told.
         if parse(task["told"]) <= parse(task["due"]) - lead and once(db, f"before:{task['id']}:{task['due']}:{task['staff']}", at):
@@ -2293,7 +2437,7 @@ def escalate_overdue(db, at, settings):
     agreed = {row["id"] for row in db.execute("SELECT id FROM staff WHERE alerts='on' AND role IN ('owner','manager')")}
     for task in db.execute("""
         SELECT t.id,t.title,t.due,t.staff,t.reviewer,s.name AS assignee FROM tasks t JOIN staff s ON s.id=t.staff
-        WHERE t.status!='completed' AND t.review IS NOT 'pending' AND t.due<=? ORDER BY t.due,t.id
+        WHERE t.status!='completed' AND t.review IS NOT 'pending' AND t.due<=? AND t.id NOT IN (SELECT task FROM visits) ORDER BY t.due,t.id
     """, (stamp(at - timedelta(hours=settings["escalate_after"])),)).fetchall():
         contact = task["reviewer"] or settings["escalate_to"]
         if contact in agreed and contact != task["staff"] and once(db, f"overdue:{task['id']}:{task['due']}:{contact}", at):
@@ -2313,7 +2457,7 @@ def close_of_day(db, at, settings):
         rows = db.execute("""
             SELECT t.id,t.staff,t.title FROM tasks t LEFT JOIN daily_task_prompts p ON p.task=t.id
             WHERE t.status!='completed' AND t.review IS NOT 'pending' AND substr(t.created,1,10)<? AND (p.day IS NULL OR p.day<?)
-            AND NOT EXISTS (
+            AND t.id NOT IN (SELECT task FROM visits) AND NOT EXISTS (
                 SELECT 1 FROM task_history h WHERE h.task=t.id AND h.actor=t.staff AND h.at LIKE ?
                 AND (h.note IS NOT NULL OR h.status!='assigned')
             )
@@ -2351,14 +2495,15 @@ def workspace(db, actor, at, start, end):
     if my_shift:
         shift_records = attendance_records(db, actor, my_shift["day"], my_shift["day"], at, actor["id"])
         my_shift = shift_records[0]
-    activity = [dict(row) for row in db.execute("""
+    steps = " ".join(f"WHEN h.kind='visit:{name}' THEN '{label}'" for name, label in visits.STEPS.items())
+    activity = [dict(row) for row in db.execute(f"""
         SELECT at,name,detail FROM (
-            SELECT h.at AS at,s.name AS name,'Task #' || t.id || ' · ' || CASE
+            SELECT h.at AS at,s.name AS name,CASE WHEN h.kind LIKE 'visit:%' THEN 'Visit #' ELSE 'Task #' END || t.id || ' · ' || CASE {steps}
                 WHEN h.kind='submitted' THEN 'Sent for review' WHEN h.kind='approved' THEN 'Approved'
                 WHEN h.kind='changes' THEN 'Changes requested' WHEN h.kind='reassigned' THEN 'Reassigned'
                 WHEN h.kind='edited' THEN 'Details updated' WHEN h.note IS NOT NULL THEN 'Progress update' ELSE h.status END AS detail
             FROM task_history h JOIN staff s ON h.actor=s.id JOIN tasks t ON h.task=t.id
-            WHERE h.kind IS NOT 'checklist' AND (? OR t.staff=?)
+            WHERE h.kind IS NOT 'checklist' AND h.kind IS NOT 'visit:reason' AND (? OR t.staff=?)
             UNION ALL
             SELECT a.clock_out AS at,s.name AS name,CASE a.auto WHEN 1 THEN 'Automatically checked out' ELSE 'Checked out' END
             FROM attendance a JOIN staff s ON a.staff=s.id WHERE a.clock_out IS NOT NULL AND (? OR a.staff=?)
@@ -2368,6 +2513,7 @@ def workspace(db, actor, at, start, end):
         "unread": sum(row["unread"] for row in conversations(db, actor)) if actor["role"] in MANAGERS else 0,
         "today": today, "now": stamp(at), "demo": DEMO, "actor": actor, "settings": get_settings(db),
         "staff": staff, "today_records": current, "my_shift": my_shift, "attendance": records, "tasks": task_records(db, actor, at),
+        "visits": visits.records(db, actor, at), "updates": updates.feed(db, actor, at) if actor["role"] in MANAGERS else None,
         "projects": project_records(db, actor) if actor["role"] in MANAGERS else [],
         "templates": template_records(db, actor) if actor["role"] in MANAGERS else [],
         "attendance_totals": attendance_totals(db, actor, start, end, at, records=records), "activity": activity,

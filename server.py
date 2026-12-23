@@ -13,12 +13,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import teamdesk as app
+import ai
 import saas
 import billing
 import google_signin
 import whatsapp
 import whatsapp_connect as connect
 import openwa_gateway as openwa
+import updates
+import visits
 
 HOST = os.getenv("TEAMDESK_HOST", "127.0.0.1")
 PORT = int(os.getenv("TEAMDESK_PORT", "8765"))
@@ -218,6 +221,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.whatsapp_setup(method, path, company)
         if method == "POST" and path in {"/api/billing/checkout", "/api/billing/portal"}:
             return self.saas_billing(path, company)
+        if method == "POST" and path == "/api/ai-key":
+            return self.ai_key(company)
         if method != "GET" and path != "/api/conversation" and not saas.active(company):
             raise app.Problem("This workspace plan has expired. Contact the operator to renew.", 402)
         with saas.workspace(company):
@@ -296,6 +301,22 @@ class Handler(BaseHTTPRequestHandler):
             connect.bind_meta(company, data.get("id"))
             return self.json({"ok":True})
         raise app.Problem("Page not found.", 404)
+
+    def ai_key(self, company):
+        """Save or remove the owner's AI key. Checking it calls the provider, so no database is held open meanwhile."""
+        if self.headers.get_content_type() != "application/json":
+            raise app.Problem("Send application/json.", 415)
+        data = self.object_body(self.request_body(16384))
+        with saas.workspace(company), app.transaction() as db:
+            app.manager(self.actor(db), owner_only=True)
+        if data.get("remove") is True:
+            ai.remove(company["id"])
+            return self.json(ai.status(company["id"]))
+        if not saas.active(company):
+            raise app.Problem("This workspace plan has expired. Contact the operator to renew.", 402)
+        saas.throttle("ai-key:" + company["id"], 10, 600)
+        ai.save(company["id"], ai.connect(data.get("key"), data.get("provider")))
+        return self.json(ai.status(company["id"]))
 
     def saas_billing(self, path, company):
         if self.headers.get_content_type() != "application/json":
@@ -427,6 +448,7 @@ class Handler(BaseHTTPRequestHandler):
                 value["plan"] = {"name": company["plan"], "expires": company["expires"],
                                  "active": saas.active(company), "seats": saas.PLANS[company["plan"]]}
                 if actor["role"] == "owner":
+                    value["ai"] = ai.status(company["id"])
                     value["whatsapp_onboarding"] = connect.availability()
                     account = billing.account(company["id"])
                     value["billing"] = {"plans": list(billing.prices()) if billing.enabled() else [],
@@ -492,6 +514,14 @@ class Handler(BaseHTTPRequestHandler):
             if status not in ("assigned", "started", "paused", "completed"):
                 raise app.Problem("Unknown task status.")
             return {"ok": True, "review": app.change_task(db, actor, data.get("id"), status, at) == "review"}
+        elif path == "/api/visit-step":
+            visits.record_for(db, actor, data, at)
+        elif path == "/api/visit-cancel":
+            visits.cancel(db, actor, data.get("id"), at)
+        elif path == "/api/update-sort":
+            return {"reply": updates.decide(db, actor, data.get("id"), data.get("sort"), at)}
+        elif path == "/api/update-handled":
+            updates.handled(db, actor, data.get("id"))
         elif path == "/api/task-edit":
             app.edit_task(db, actor, data, at)
         elif path == "/api/task-check":
